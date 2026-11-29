@@ -210,6 +210,11 @@ inline val int32(const std::vector<int32_t>& v)
     return val::global("Int32Array").new_(emscripten::typed_memory_view(v.size(), v.data()));
 }
 
+inline val uint32(const std::vector<uint32_t>& v)
+{
+    return val::global("Uint32Array").new_(emscripten::typed_memory_view(v.size(), v.data()));
+}
+
 template <typename T>
 inline val number_array(const std::vector<T>& v)
 {

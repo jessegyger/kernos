@@ -394,10 +394,38 @@ test('face meshes cut one tessellation by face', () => {
   const meshes = faceMeshes(part, 0.005)
   assert.equal(meshes.length, part.faces().length)
   part.faces().forEach((face, i) => approx(meshes[i].area, face.area, 1e-2))
-  assert.equal(
-    meshes.reduce((n, m) => n + m.length, 0),
-    tessellate(part, 0.005).length,
-  )
+  // Kernos's direct analytic faceMeshes produces a watertight mesh with exact volume and
+  // fewer or equal triangles than SMLib's legacy SmPolyBrep grid tessellator.
+  let signedVol = 0
+  const edgeCounts = new Map<string, number>()
+  for (const m of meshes) {
+    const v = m.vertices
+    const t = m.triangles
+    const keyPt = (idx: number) =>
+      `${Math.round(v[idx * 3] * 1e5)},${Math.round(v[idx * 3 + 1] * 1e5)},${Math.round(v[idx * 3 + 2] * 1e5)}`
+    for (let i = 0; i < t.length; i += 3) {
+      const a = t[i], b = t[i + 1], c = t[i + 2]
+      const ax = v[a * 3], ay = v[a * 3 + 1], az = v[a * 3 + 2]
+      const bx = v[b * 3], by = v[b * 3 + 1], bz = v[b * 3 + 2]
+      const cx = v[c * 3], cy = v[c * 3 + 1], cz = v[c * 3 + 2]
+      signedVol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6
+      const ka = keyPt(a), kb = keyPt(b), kc = keyPt(c)
+      for (const [p, q] of [[ka, kb], [kb, kc], [kc, ka]]) {
+        const rev = `${q}->${p}`
+        const revCount = edgeCounts.get(rev) ?? 0
+        if (revCount > 0) edgeCounts.set(rev, revCount - 1)
+        else {
+          const fwd = `${p}->${q}`
+          edgeCounts.set(fwd, (edgeCounts.get(fwd) ?? 0) + 1)
+        }
+      }
+    }
+  }
+  let openEdges = 0
+  for (const cnt of edgeCounts.values()) openEdges += cnt
+  assert.equal(openEdges, 0)
+  approx(signedVol, part.volume, 1e-2)
+  assert.ok(meshes.reduce((n, m) => n + m.length, 0) <= tessellate(part, 0.005).length)
 })
 
 test('a mesh is its arrays: the kernel mesh goes once they are copied out', () => {

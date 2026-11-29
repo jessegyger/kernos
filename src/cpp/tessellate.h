@@ -50,4 +50,16 @@ std::vector<int32_t> poly_face_indices(SmPolyBrep* poly, SmBrep* brep);
 double grid_deviation(const SmFace* face, double chord_height_tolerance, double surface_angle_tolerance_deg,
                       double max_edge_length);
 
+// Flat per-face triangle mesh produced directly via SM_PO_TRIANGLES without building SmPolyBrep.
+struct FlatFaceMesh
+{
+    std::vector<double> vertices;    // 3 * numVerts
+    std::vector<uint32_t> triangles; // 3 * numTris
+    std::vector<float> normals;      // 9 * numTris (per-corner normals, matching Mesh.normals)
+};
+
+// Returns true and fills `out` (in brep->GetFaces() order) when the direct zero-PolyBrep fast path
+// succeeded; returns false to fall back to tessellate() + _faceMeshes().
+bool face_meshes_fast(SmBrep* brep, const TessellateOptions& options, std::vector<FlatFaceMesh>& out);
+
 }  // namespace smlibpy

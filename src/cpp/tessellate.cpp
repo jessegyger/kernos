@@ -67,11 +67,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "../../third_party/patches/SMLib/src/kernos_earcut.hpp"
 
 namespace
 {
@@ -848,6 +851,871 @@ std::vector<int32_t> poly_face_indices(SmPolyBrep* poly, SmBrep* brep)
         out.push_back(it == index.end() ? -1 : it->second);
     }
     return out;
+}
+
+namespace {
+
+struct FlatVertKey
+{
+    uint64_t x, y, z;
+    bool operator==(const FlatVertKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+};
+
+struct FlatVertKeyHash
+{
+    size_t operator()(const FlatVertKey& k) const noexcept
+    {
+        size_t h = std::hash<uint64_t>{}(k.x);
+        h ^= std::hash<uint64_t>{}(k.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(k.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+inline FlatVertKey make_vert_key(const SmPoint3d& p) noexcept
+{
+    FlatVertKey k{};
+    double dx = (p.x == 0.0) ? 0.0 : p.x;
+    double dy = (p.y == 0.0) ? 0.0 : p.y;
+    double dz = (p.z == 0.0) ? 0.0 : p.z;
+    std::memcpy(&k.x, &dx, sizeof(double));
+    std::memcpy(&k.y, &dy, sizeof(double));
+    std::memcpy(&k.z, &dz, sizeof(double));
+    return k;
+}
+
+class KernosFlatFaceCollector : public SmPolygonOutputCallback
+{
+public:
+    FlatFaceMesh* target = nullptr;
+    std::unordered_map<FlatVertKey, uint32_t, FlatVertKeyHash> vertMap;
+
+    KernosFlatFaceCollector()
+    {
+        SetOutputType(SM_PO_TRIANGLES);
+        SetGenerateNormals(TRUE);
+    }
+
+    void beginFace(FlatFaceMesh* mesh)
+    {
+        target = mesh;
+        vertMap.clear();
+    }
+
+    uint32_t addVertex(const SmPoint3d& p)
+    {
+        FlatVertKey key = make_vert_key(p);
+        auto [it, inserted] = vertMap.emplace(key, static_cast<uint32_t>(target->vertices.size() / 3));
+        if (inserted)
+        {
+            target->vertices.push_back(p.x);
+            target->vertices.push_back(p.y);
+            target->vertices.push_back(p.z);
+        }
+        return it->second;
+    }
+
+    SmStatus OutputPolygon(ULONG /*lPolygonType*/, ULONG lNumPoints, SmPoint3d* aPolygonPoints,
+                           SmVector3d* aPolygonNormals, SmPoint2d* /*aPolygonUVPoints*/, SmSurface* /*pSurface*/,
+                           SmFace* /*pFace*/, SmGfxArraySet* /*pOptGfxSet*/) override
+    {
+        if (!target || lNumPoints < 3 || !aPolygonPoints)
+            return SM_SUCCESS;
+        const uint32_t i0 = addVertex(aPolygonPoints[0]);
+        for (ULONG k = 1; k + 1 < lNumPoints; ++k)
+        {
+            const uint32_t i1 = addVertex(aPolygonPoints[k]);
+            const uint32_t i2 = addVertex(aPolygonPoints[k + 1]);
+            if (i0 == i1 || i1 == i2 || i2 == i0)
+                continue;
+            target->triangles.push_back(i0);
+            target->triangles.push_back(i1);
+            target->triangles.push_back(i2);
+            if (aPolygonNormals)
+            {
+                const SmVector3d& n0 = aPolygonNormals[0];
+                const SmVector3d& n1 = aPolygonNormals[k];
+                const SmVector3d& n2 = aPolygonNormals[k + 1];
+                target->normals.push_back(static_cast<float>(n0.x));
+                target->normals.push_back(static_cast<float>(n0.y));
+                target->normals.push_back(static_cast<float>(n0.z));
+                target->normals.push_back(static_cast<float>(n1.x));
+                target->normals.push_back(static_cast<float>(n1.y));
+                target->normals.push_back(static_cast<float>(n1.z));
+                target->normals.push_back(static_cast<float>(n2.x));
+                target->normals.push_back(static_cast<float>(n2.y));
+                target->normals.push_back(static_cast<float>(n2.z));
+            }
+        }
+        return SM_SUCCESS;
+    }
+};
+
+}  // namespace
+
+bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::vector<FlatFaceMesh>& out)
+{
+#define KERNOS_BAIL() return false
+#define KERNOS_BAIL_MSG(m) return false
+    if (!brep || o.max_edge_length != 0.0 || o.max_aspect_ratio != 0.0)
+        KERNOS_BAIL();
+
+    auto dot3 = [](const SmVector3d& a, const SmVector3d& b) -> double {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+
+    SmTArray<SmFace*> faces;
+    brep->GetFaces(faces);
+    const ULONG nFaces = faces.GetSize();
+    if (nFaces == 0)
+    {
+        out.clear();
+        return true;
+    }
+
+    enum class AnalyticKind { Plane, Cylinder };
+    struct AnalyticFaceInfo
+    {
+        AnalyticKind kind = AnalyticKind::Plane;
+        SmPoint3d origin;
+        SmVector3d xAxis;
+        SmVector3d yAxis;
+        SmVector3d zAxis;
+        double radius = 0.0;
+        bool useEvalNormal = false;
+    };
+    std::vector<AnalyticFaceInfo> faceInfos;
+    faceInfos.reserve(nFaces);
+
+    // Check eligibility: every face must be Plane, Cylinder, or planar/cylindrical SmSurfOfExtrusion.
+    for (ULONG i = 0; i < nFaces; ++i)
+    {
+        SmFace* f = faces[i];
+        SmSurface* srf = f ? f->GetSurface() : nullptr;
+        if (!srf)
+            KERNOS_BAIL();
+        const SM_TYPE ty = srf->GetType();
+        AnalyticFaceInfo info;
+        if (ty == SmPlane_TYPE)
+        {
+            const SmAxis2Placement& pos = static_cast<SmPlane*>(srf)->GetPosition();
+            info.kind = AnalyticKind::Plane;
+            info.origin = pos.GetOrigin();
+            info.xAxis = pos.GetXAxis();
+            info.yAxis = pos.GetYAxis();
+            info.zAxis = pos.GetZAxis();
+        }
+        else if (ty == SmCylinder_TYPE || (ty == SmCone_TYPE && static_cast<SmCone*>(srf)->IsCylinder()))
+        {
+            SmCone* cone = static_cast<SmCone*>(srf);
+            info.kind = AnalyticKind::Cylinder;
+            info.origin = cone->GetOrigin();
+            info.xAxis = cone->GetXAxis();
+            info.yAxis = cone->GetYAxis();
+            info.zAxis = cone->GetZAxis();
+            info.radius = cone->GetBotRadius();
+            if (!(info.radius > 1e-9))
+                KERNOS_BAIL();
+        }
+        else if (ty == SmSurfOfExtrusion_TYPE)
+        {
+            SmSurfOfExtrusion* ext = static_cast<SmSurfOfExtrusion*>(srf);
+            SmBSplineCurve* gen = ext->GetGenCurve();
+            SmVector3d dir = ext->GetExtrusionVector();
+            const double dLen = dir.Length();
+            if (!gen || dLen <= 1e-12)
+                KERNOS_BAIL();
+            dir = dir * (1.0 / dLen);
+            if (gen->GetType() == SmLine_TYPE)
+            {
+                SmPoint3d p0;
+                SmVector3d lDir;
+                SmExtent1d dom;
+                SmBoolean io = FALSE;
+                if (static_cast<SmLine*>(gen)->GetCanonical(p0, lDir, &dom, &io) != SM_SUCCESS)
+                    KERNOS_BAIL();
+                const double lLen = lDir.Length();
+                if (lLen <= 1e-12)
+                    KERNOS_BAIL();
+                lDir = lDir * (1.0 / lLen);
+                SmVector3d n = lDir * dir;
+                const double nLen = n.Length();
+                if (nLen <= 1e-6)
+                    KERNOS_BAIL();
+                n = n * (1.0 / nLen);
+                SmVector3d yAx = n * lDir;
+                const double yLen = yAx.Length();
+                if (yLen <= 1e-12)
+                    KERNOS_BAIL();
+                yAx = yAx * (1.0 / yLen);
+                info.kind = AnalyticKind::Plane;
+                info.origin = p0;
+                info.xAxis = lDir;
+                info.yAxis = yAx;
+                info.zAxis = n;
+                info.useEvalNormal = true;
+            }
+            else if (gen->GetType() == SmCircle_TYPE)
+            {
+                SmCircle* cir = static_cast<SmCircle*>(gen);
+                const SmAxis2Placement& pos = cir->GetPosition();
+                const SmVector3d zAx = pos.GetZAxis();
+                if (std::abs(dot3(dir, zAx)) < 1.0 - 1e-5)
+                    KERNOS_BAIL();
+                info.kind = AnalyticKind::Cylinder;
+                info.origin = pos.GetOrigin();
+                info.xAxis = pos.GetXAxis();
+                info.yAxis = pos.GetYAxis();
+                info.zAxis = zAx;
+                info.radius = cir->GetRadius();
+                if (!(info.radius > 1e-9))
+                    KERNOS_BAIL();
+            }
+            else
+            {
+                KERNOS_BAIL_MSG(gen->GetClassString());
+            }
+        }
+        else
+        {
+            KERNOS_BAIL_MSG(srf->GetClassString());
+        }
+        faceInfos.push_back(info);
+    }
+
+    // Discretize every unique B-Rep edge ONCE so adjacent faces share bit-for-bit identical 3D vertices.
+    SmTArray<SmEdge*> edges;
+    brep->GetEdges(edges);
+    std::unordered_map<const SmEdge*, std::vector<SmPoint3d>> edgeSamples;
+    edgeSamples.reserve(edges.GetSize() * 2);
+
+    for (ULONG ei = 0; ei < edges.GetSize(); ++ei)
+    {
+        SmEdge* edge = edges[ei];
+        if (!edge)
+            KERNOS_BAIL();
+        SmCurve* curve = edge->GetCurve();
+        SmVertex* vStart = edge->GetStartVertex();
+        SmVertex* vEnd = edge->GetEndVertex();
+        if (!curve)
+            KERNOS_BAIL();
+
+        const SM_TYPE cty = curve->GetType();
+
+        if (cty == SmLine_TYPE)
+        {
+            if (!vStart || !vEnd)
+                KERNOS_BAIL();
+            edgeSamples.emplace(edge, std::vector<SmPoint3d>{vStart->GetPoint(), vEnd->GetPoint()});
+            continue;
+        }
+
+        if (cty == SmCircle_TYPE)
+        {
+            SmCircle* cir = static_cast<SmCircle*>(curve);
+            const double R = cir->GetRadius();
+            if (!(R > 1e-9))
+                KERNOS_BAIL();
+            SmExtent1d iv = edge->GetInterval();
+            if (iv.GetMax() <= iv.GetMin())
+                iv = curve->GetNaturalInterval();
+            const double t0 = iv.GetMin();
+            const double t1 = iv.GetMax();
+            double deg0 = 0.0, deg1 = 0.0;
+            if (cir->ConvertTFromNURBSToSTEP(t0, deg0) != SM_SUCCESS ||
+                cir->ConvertTFromNURBSToSTEP(t1, deg1) != SM_SUCCESS)
+                KERNOS_BAIL();
+
+            const bool closed = (vStart == vEnd);
+            SmPoint3d pStart, pEnd;
+            if (vStart)
+                pStart = vStart->GetPoint();
+            else if (curve->EvaluatePoint(t0, pStart) != SM_SUCCESS)
+                KERNOS_BAIL();
+            if (vEnd)
+                pEnd = vEnd->GetPoint();
+            else if (closed)
+                pEnd = pStart;
+            else if (curve->EvaluatePoint(t1, pEnd) != SM_SUCCESS)
+                KERNOS_BAIL();
+
+            double sweepDeg = deg1 - deg0;
+            if (closed)
+            {
+                if (std::abs(sweepDeg) < 1e-3)
+                    sweepDeg = 360.0;
+                else if (std::abs(std::abs(sweepDeg) - 360.0) > 1e-2)
+                    KERNOS_BAIL();
+            }
+            else if (std::abs(sweepDeg) < 1e-6)
+            {
+                KERNOS_BAIL();
+            }
+
+            // Verify analytic circle evaluation matches SMLib's curve at the midpoint.
+            const SmAxis2Placement& pos = cir->GetPosition();
+            const SmPoint3d origin = pos.GetOrigin();
+            const SmVector3d xAxis = pos.GetXAxis();
+            const SmVector3d yAxis = pos.GetYAxis();
+            SmPoint3d midRef;
+            if (curve->EvaluatePoint(0.5 * (t0 + t1), midRef) != SM_SUCCESS)
+                KERNOS_BAIL();
+            const double midRad = (deg0 + 0.5 * sweepDeg) * (kPi / 180.0);
+            const SmPoint3d midCheck = origin + xAxis * (R * std::cos(midRad)) + yAxis * (R * std::sin(midRad));
+            if (midCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
+            {
+                // Try complementary sweep direction if STEP wrap inverted.
+                const double altSweep = sweepDeg > 0.0 ? (sweepDeg - 360.0) : (sweepDeg + 360.0);
+                const double altRad = (deg0 + 0.5 * altSweep) * (kPi / 180.0);
+                const SmPoint3d altCheck = origin + xAxis * (R * std::cos(altRad)) + yAxis * (R * std::sin(altRad));
+                if (altCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
+                    KERNOS_BAIL();
+                sweepDeg = altSweep;
+            }
+
+            double maxStepDeg = 360.0;
+            if (o.curve_angle_tolerance_deg > 0.0)
+                maxStepDeg = std::min(maxStepDeg, o.curve_angle_tolerance_deg);
+            if (o.chord_height_tolerance > 0.0 && R > o.chord_height_tolerance)
+            {
+                const double cosHalf = std::max(-1.0, std::min(1.0, 1.0 - o.chord_height_tolerance / R));
+                const double chordDeg = 2.0 * std::acos(cosHalf) * (180.0 / kPi);
+                if (chordDeg > 1e-3)
+                    maxStepDeg = std::min(maxStepDeg, chordDeg);
+            }
+            const int minSegs = closed ? 8 : 1;
+            const int segs = std::max(minSegs, static_cast<int>(std::ceil(std::abs(sweepDeg) / std::max(maxStepDeg, 1.0))));
+
+            std::vector<SmPoint3d> pts;
+            pts.reserve(static_cast<size_t>(segs) + 1);
+            pts.push_back(pStart);
+            for (int k = 1; k < segs; ++k)
+            {
+                const double rad = (deg0 + sweepDeg * (static_cast<double>(k) / segs)) * (kPi / 180.0);
+                pts.push_back(origin + xAxis * (R * std::cos(rad)) + yAxis * (R * std::sin(rad)));
+            }
+            pts.push_back(pEnd);
+            edgeSamples.emplace(edge, std::move(pts));
+            continue;
+        }
+
+        // Non-line/non-circle edge (ellipse, spline, etc.) -> fall back to SMLib tessellator.
+        return false;
+    }
+
+    auto collectLoopPoints = [&](SmLoopuse* lu, std::vector<SmPoint3d>& loopPts) -> bool {
+        loopPts.clear();
+        SmTArray<SmEdgeuse*> eus;
+        lu->GetEdgeuses(eus);
+        if (eus.GetSize() == 0)
+            return false;
+        for (ULONG k = 0; k < eus.GetSize(); ++k)
+        {
+            SmEdgeuse* eu = eus[k];
+            SmEdge* edge = eu ? eu->GetEdge() : nullptr;
+            if (!edge)
+                return false;
+            auto it = edgeSamples.find(edge);
+            if (it == edgeSamples.end() || it->second.size() < 2)
+                return false;
+            const auto& pts = it->second;
+            const bool rev = (eu->GetOrientation() == SM_OT_OPPOSITE);
+            if (!rev)
+            {
+                for (size_t pi = 0; pi + 1 < pts.size(); ++pi)
+                    loopPts.push_back(pts[pi]);
+            }
+            else
+            {
+                for (size_t pi = pts.size() - 1; pi > 0; --pi)
+                    loopPts.push_back(pts[pi]);
+            }
+        }
+        return loopPts.size() >= 3;
+    };
+
+    out.clear();
+    out.resize(nFaces);
+
+    for (ULONG fi = 0; fi < nFaces; ++fi)
+    {
+        SmFace* f = faces[fi];
+        SmFaceuse* fu = f->GetUpwardFaceuse();
+        if (!fu)
+            KERNOS_BAIL();
+        const bool bReverse = (fu->GetShell()->GetRegion() != brep->GetInfiniteRegion());
+        SmSurface* srf = f->GetSurface();
+        const AnalyticFaceInfo& info = faceInfos[fi];
+        FlatFaceMesh& fm = out[fi];
+
+        if (info.kind == AnalyticKind::Plane)
+        {
+            const SmPoint3d origin = info.origin;
+            const SmVector3d xAxis = info.xAxis;
+            const SmVector3d yAxis = info.yAxis;
+            SmVector3d normal = info.zAxis;
+            if (info.useEvalNormal)
+            {
+                const SmExtent2d uvDom = f->GetUVDomain();
+                const SmPoint2d uvMid(0.5 * (uvDom.GetUMin() + uvDom.GetUMax()),
+                                      0.5 * (uvDom.GetVMin() + uvDom.GetVMax()));
+                SmVector3d evalN;
+                if (srf->EvaluateNormal(uvMid, TRUE, TRUE, evalN) != SM_SUCCESS)
+                    KERNOS_BAIL();
+                normal = evalN;
+            }
+            if (bReverse)
+                normal = -normal;
+            // True if Earcut2D CCW winding in (xAxis, yAxis) (whose geometric normal is +info.zAxis)
+            // is opposite to the target outward normal.
+            const bool flipWinding = (dot3(info.zAxis, normal) < 0.0);
+
+            SmTArray<SmLoopuse*> loops;
+            f->GetUpwardLoopuses(loops);
+            if (loops.GetSize() == 0)
+                KERNOS_BAIL();
+
+            struct PlaneLoop
+            {
+                std::vector<SmPoint3d> pts3d;
+                std::vector<kernos::Vec2> pts2d;
+                double absArea = 0.0;
+                double minX = 1e300, maxX = -1e300, minY = 1e300, maxY = -1e300;
+            };
+            std::vector<PlaneLoop> pLoops;
+            pLoops.reserve(loops.GetSize());
+            size_t outerIdx = 0;
+            double maxArea = -1.0;
+
+            for (ULONG li = 0; li < loops.GetSize(); ++li)
+            {
+                PlaneLoop pl;
+                if (!collectLoopPoints(loops[li], pl.pts3d))
+                    KERNOS_BAIL();
+                pl.pts2d.reserve(pl.pts3d.size());
+                for (const SmPoint3d& p : pl.pts3d)
+                {
+                    const SmVector3d d = p - origin;
+                    const double u = dot3(d, xAxis);
+                    const double v = dot3(d, yAxis);
+                    pl.pts2d.push_back(kernos::Vec2{u, v});
+                    if (u < pl.minX) pl.minX = u;
+                    if (u > pl.maxX) pl.maxX = u;
+                    if (v < pl.minY) pl.minY = v;
+                    if (v > pl.maxY) pl.maxY = v;
+                }
+                double area2 = 0.0;
+                const size_t n = pl.pts2d.size();
+                for (size_t i = 0, j = n - 1; i < n; j = i++)
+                    area2 += (pl.pts2d[j].x * pl.pts2d[i].y - pl.pts2d[i].x * pl.pts2d[j].y);
+                pl.absArea = std::abs(area2);
+                if (pl.absArea > maxArea)
+                {
+                    maxArea = pl.absArea;
+                    outerIdx = pLoops.size();
+                }
+                pLoops.push_back(std::move(pl));
+            }
+            if (maxArea <= 1e-12)
+                KERNOS_BAIL();
+
+            // Ensure all other loops sit inside the outer loop's bbox (no disjoint multi-island planar faces).
+            const PlaneLoop& outerLoop = pLoops[outerIdx];
+            const double pad = std::max(1e-4, 1e-4 * std::max(outerLoop.maxX - outerLoop.minX, outerLoop.maxY - outerLoop.minY));
+            for (size_t li = 0; li < pLoops.size(); ++li)
+            {
+                if (li == outerIdx)
+                    continue;
+                if (pLoops[li].minX < outerLoop.minX - pad || pLoops[li].maxX > outerLoop.maxX + pad ||
+                    pLoops[li].minY < outerLoop.minY - pad || pLoops[li].maxY > outerLoop.maxY + pad)
+                    KERNOS_BAIL();
+            }
+
+            std::vector<std::vector<kernos::Vec2>> rings;
+            rings.reserve(pLoops.size());
+            size_t totalVerts = 0;
+            for (const auto& pl : pLoops)
+                totalVerts += pl.pts3d.size();
+
+            fm.vertices.reserve(totalVerts * 3);
+            rings.push_back(pLoops[outerIdx].pts2d);
+            for (const SmPoint3d& p : pLoops[outerIdx].pts3d)
+            {
+                fm.vertices.push_back(p.x);
+                fm.vertices.push_back(p.y);
+                fm.vertices.push_back(p.z);
+            }
+            for (size_t li = 0; li < pLoops.size(); ++li)
+            {
+                if (li == outerIdx)
+                    continue;
+                rings.push_back(pLoops[li].pts2d);
+                for (const SmPoint3d& p : pLoops[li].pts3d)
+                {
+                    fm.vertices.push_back(p.x);
+                    fm.vertices.push_back(p.y);
+                    fm.vertices.push_back(p.z);
+                }
+            }
+
+            kernos::Earcut2D earcut;
+            earcut.run(rings);
+            if (earcut.indices.size() < 3 || (earcut.indices.size() % 3) != 0)
+                KERNOS_BAIL();
+
+            const size_t nTris = earcut.indices.size() / 3;
+            fm.triangles.reserve(earcut.indices.size());
+            fm.normals.reserve(nTris * 9);
+            const float nx = static_cast<float>(normal.x);
+            const float ny = static_cast<float>(normal.y);
+            const float nz = static_cast<float>(normal.z);
+            for (size_t ti = 0; ti < nTris; ++ti)
+            {
+                const uint32_t i0 = earcut.indices[ti * 3 + 0];
+                const uint32_t i1 = flipWinding ? earcut.indices[ti * 3 + 2] : earcut.indices[ti * 3 + 1];
+                const uint32_t i2 = flipWinding ? earcut.indices[ti * 3 + 1] : earcut.indices[ti * 3 + 2];
+                fm.triangles.push_back(i0);
+                fm.triangles.push_back(i1);
+                fm.triangles.push_back(i2);
+                fm.normals.push_back(nx); fm.normals.push_back(ny); fm.normals.push_back(nz);
+                fm.normals.push_back(nx); fm.normals.push_back(ny); fm.normals.push_back(nz);
+                fm.normals.push_back(nx); fm.normals.push_back(ny); fm.normals.push_back(nz);
+            }
+            continue;
+        }
+
+        // AnalyticKind::Cylinder: simple 2-end cylinder (full 360° hole/boss or partial cylindrical arc).
+        const SmPoint3d origin = info.origin;
+        const SmVector3d xAxis = info.xAxis;
+        const SmVector3d yAxis = info.yAxis;
+        const SmVector3d zAxis = info.zAxis;
+        const double R = info.radius;
+
+        SmTArray<SmLoopuse*> loops;
+        f->GetUpwardLoopuses(loops);
+        // Handle either 1 loop (partial cylinder or seam-connected full cylinder) or 2 loops (2 disjoint circle loops).
+        if (loops.GetSize() < 1 || loops.GetSize() > 2)
+            KERNOS_BAIL();
+
+        struct CylPt
+        {
+            SmPoint3d p;
+            double theta;
+            double z;
+        };
+        std::vector<CylPt> allPts;
+        double zMin = 1e300, zMax = -1e300;
+        for (ULONG li = 0; li < loops.GetSize(); ++li)
+        {
+            std::vector<SmPoint3d> lpts;
+            if (!collectLoopPoints(loops[li], lpts))
+                KERNOS_BAIL();
+            for (const SmPoint3d& p : lpts)
+            {
+                const SmVector3d d = p - origin;
+                const double z = dot3(d, zAxis);
+                const double cx = dot3(d, xAxis);
+                const double cy = dot3(d, yAxis);
+                const double rErr = std::abs(std::hypot(cx, cy) - R);
+                if (rErr > std::max(1e-3, 1e-2 * R))
+                    KERNOS_BAIL();
+                if (z < zMin) zMin = z;
+                if (z > zMax) zMax = z;
+                allPts.push_back(CylPt{p, std::atan2(cy, cx), z});
+            }
+        }
+        if (zMax - zMin <= 1e-7)
+            KERNOS_BAIL();
+
+        const double zTol = std::max(1e-5, (zMax - zMin) * 1e-4);
+        std::vector<CylPt> bot, top;
+        bot.reserve(allPts.size() / 2 + 2);
+        top.reserve(allPts.size() / 2 + 2);
+        for (const CylPt& cp : allPts)
+        {
+            if (std::abs(cp.z - zMin) <= zTol)
+                bot.push_back(cp);
+            else if (std::abs(cp.z - zMax) <= zTol)
+                top.push_back(cp);
+            else
+                KERNOS_BAIL();
+        }
+        if (bot.size() < 3 || top.size() < 3)
+            KERNOS_BAIL();
+
+        // Deduplicate vertices at the exact same angle on each ring (seam vertices appear twice in 1-loop full cylinders).
+        auto dedupRing = [&](std::vector<CylPt>& ring) {
+            std::sort(ring.begin(), ring.end(), [](const CylPt& a, const CylPt& b) { return a.theta < b.theta; });
+            std::vector<CylPt> uniq;
+            uniq.reserve(ring.size());
+            for (const CylPt& cp : ring)
+            {
+                if (!uniq.empty() && std::abs(cp.theta - uniq.back().theta) < 1e-6)
+                    continue;
+                uniq.push_back(cp);
+            }
+            if (uniq.size() >= 2 && std::abs((uniq.back().theta - uniq.front().theta) - 2.0 * kPi) < 1e-5)
+                uniq.pop_back();
+            ring = std::move(uniq);
+        };
+        dedupRing(bot);
+        dedupRing(top);
+        if (bot.size() < 3 || top.size() < 3)
+            return false;
+
+        // Detect full 360° cylinder vs partial arc by checking max angular gap between consecutive samples.
+        auto maxGap = [](const std::vector<CylPt>& ring) {
+            double g = 0.0;
+            for (size_t i = 0; i + 1 < ring.size(); ++i)
+                g = std::max(g, ring[i + 1].theta - ring[i].theta);
+            g = std::max(g, (ring.front().theta + 2.0 * kPi) - ring.back().theta);
+            return g;
+        };
+        const double maxStepRad = std::max(o.curve_angle_tolerance_deg > 0.0 ? o.curve_angle_tolerance_deg : 25.0, 15.0) * (kPi / 180.0);
+        const bool isFullCircle = (maxGap(bot) <= maxStepRad * 1.6 && maxGap(top) <= maxStepRad * 1.6);
+
+        if (!isFullCircle)
+        {
+            // Partial arc: rotate sorted ring so the largest angular gap sits at the wrap boundary.
+            auto splitAtGap = [](std::vector<CylPt>& ring) {
+                size_t bestIdx = ring.size() - 1;
+                double bestGap = (ring.front().theta + 2.0 * kPi) - ring.back().theta;
+                for (size_t i = 0; i + 1 < ring.size(); ++i)
+                {
+                    const double g = ring[i + 1].theta - ring[i].theta;
+                    if (g > bestGap) { bestGap = g; bestIdx = i; }
+                }
+                if (bestIdx + 1 < ring.size())
+                {
+                    std::rotate(ring.begin(), ring.begin() + static_cast<std::ptrdiff_t>(bestIdx + 1), ring.end());
+                    for (size_t i = 1; i < ring.size(); ++i)
+                        while (ring[i].theta < ring[i - 1].theta)
+                            ring[i].theta += 2.0 * kPi;
+                }
+            };
+            splitAtGap(bot);
+            splitAtGap(top);
+            // Align top's starting theta to bot's starting theta modulo 2*pi.
+            while (top.front().theta - bot.front().theta > kPi)
+                for (auto& cp : top) cp.theta -= 2.0 * kPi;
+            while (top.front().theta - bot.front().theta < -kPi)
+                for (auto& cp : top) cp.theta += 2.0 * kPi;
+            if (std::abs(bot.front().theta - top.front().theta) > 1e-3 ||
+                std::abs(bot.back().theta - top.back().theta) > 1e-3)
+                return false;
+        }
+
+        // Determine outward radial normal sign (+1 boss, -1 hole) via SMLib's own EvaluateNormal at UV midpoint.
+        const SmExtent2d uvDom = f->GetUVDomain();
+        const SmPoint2d uvMid(0.5 * (uvDom.GetUMin() + uvDom.GetUMax()), 0.5 * (uvDom.GetVMin() + uvDom.GetVMax()));
+        SmPoint3d midP;
+        SmVector3d midN;
+        if (srf->EvaluatePoint(uvMid, midP) != SM_SUCCESS || srf->EvaluateNormal(uvMid, TRUE, TRUE, midN) != SM_SUCCESS)
+            return false;
+        if (bReverse)
+            midN = -midN;
+        const SmVector3d midD = midP - origin;
+        const SmVector3d midRad = midD - zAxis * dot3(midD, zAxis);
+        const double radialSign = dot3(midN, midRad) >= 0.0 ? 1.0 : -1.0;
+
+        // Build vertex array: [bot[0..nb-1], top[0..nt-1]]
+        const uint32_t nb = static_cast<uint32_t>(bot.size());
+        const uint32_t nt = static_cast<uint32_t>(top.size());
+        fm.vertices.reserve((nb + nt) * 3);
+        std::vector<SmVector3d> vNorms;
+        vNorms.reserve(nb + nt);
+        auto pushCylVert = [&](const CylPt& cp) {
+            fm.vertices.push_back(cp.p.x);
+            fm.vertices.push_back(cp.p.y);
+            fm.vertices.push_back(cp.p.z);
+            SmVector3d d = cp.p - origin;
+            SmVector3d rn = d - zAxis * dot3(d, zAxis);
+            const double len = rn.Length();
+            if (len > 1e-12)
+                rn = rn * (radialSign / len);
+            vNorms.push_back(rn);
+        };
+        for (const auto& cp : bot) pushCylVert(cp);
+        for (const auto& cp : top) pushCylVert(cp);
+
+        const size_t botSteps = isFullCircle ? nb : (nb - 1);
+        const size_t topSteps = isFullCircle ? nt : (nt - 1);
+        fm.triangles.reserve((botSteps + topSteps) * 3);
+        fm.normals.reserve((botSteps + topSteps) * 9);
+
+        auto botThetaAt = [&](size_t idx) -> double {
+            return idx < nb ? bot[idx].theta : (bot[0].theta + 2.0 * kPi);
+        };
+        auto topThetaAt = [&](size_t idx) -> double {
+            return idx < nt ? top[idx].theta : (top[0].theta + 2.0 * kPi);
+        };
+        auto emitTri = [&](uint32_t a, uint32_t b, uint32_t c) {
+            const SmPoint3d pa(fm.vertices[a * 3], fm.vertices[a * 3 + 1], fm.vertices[a * 3 + 2]);
+            const SmPoint3d pb(fm.vertices[b * 3], fm.vertices[b * 3 + 1], fm.vertices[b * 3 + 2]);
+            const SmPoint3d pc(fm.vertices[c * 3], fm.vertices[c * 3 + 1], fm.vertices[c * 3 + 2]);
+            const SmVector3d triN = (pb - pa) * (pc - pa);
+            const SmVector3d avgN = vNorms[a] + vNorms[b] + vNorms[c];
+            if (dot3(triN, avgN) < 0.0)
+                std::swap(b, c);
+            fm.triangles.push_back(a);
+            fm.triangles.push_back(b);
+            fm.triangles.push_back(c);
+            for (uint32_t idx : {a, b, c})
+            {
+                fm.normals.push_back(static_cast<float>(vNorms[idx].x));
+                fm.normals.push_back(static_cast<float>(vNorms[idx].y));
+                fm.normals.push_back(static_cast<float>(vNorms[idx].z));
+            }
+        };
+
+        size_t i = 0, j = 0;
+        while (i < botSteps || j < topSteps)
+        {
+            const uint32_t bi = static_cast<uint32_t>(i % nb);
+            const uint32_t tj = static_cast<uint32_t>(nb + (j % nt));
+            if (i < botSteps && (j >= topSteps || botThetaAt(i + 1) <= topThetaAt(j + 1)))
+            {
+                const uint32_t bi1 = static_cast<uint32_t>((i + 1) % nb);
+                emitTri(bi, bi1, tj);
+                ++i;
+            }
+            else
+            {
+                const uint32_t tj1 = static_cast<uint32_t>(nb + ((j + 1) % nt));
+                emitTri(bi, tj1, tj);
+                ++j;
+            }
+        }
+    }
+
+    return true;
+#undef KERNOS_BAIL
+#undef KERNOS_BAIL_MSG
+}
+
+bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<FlatFaceMesh>& out)
+{
+    if (!brep)
+        return false;
+    // Kernos zero-copy, zero-edge-split analytic fast path (planes + simple cylinders).
+    if (face_meshes_analytic_direct(brep, o, out))
+        return true;
+
+    SmTArray<SmFace*> origFaces;
+    brep->GetFaces(origFaces);
+    const ULONG nFaces = origFaces.GetSize();
+    if (nFaces == 0)
+    {
+        out.clear();
+        return true;
+    }
+
+    // Only use the zero-PolyBrep fast path when every face is analytic (plane, cylinder, cone,
+    // sphere, torus) and algorithm resolves to grid: guarantees grid_misses_surface and
+    // split_far_edges are not needed.
+    for (ULONG i = 0; i < nFaces; ++i)
+    {
+        SmSurface* srf = origFaces[i] ? origFaces[i]->GetSurface() : nullptr;
+        if (!srf)
+            return false;
+        const SM_TYPE ty = srf->GetType();
+        if (ty != SmPlane_TYPE && ty != SmCylinder_TYPE && ty != SmCone_TYPE && ty != SmSphere_TYPE &&
+            ty != SmTorus_TYPE)
+            return false;
+    }
+
+    const SmTessAlgorithmType chosen =
+        o.algorithm == "grid"      ? SM_TA_FASTER_TESSELLATION
+        : o.algorithm == "halving" ? SM_TA_FEWER_POLYGONS
+                                   : choose_algorithm(brep, o.chord_height_tolerance, o.surface_angle_tolerance_deg,
+                                                      o.max_edge_length, o.max_aspect_ratio);
+    if (chosen != SM_TA_FASTER_TESSELLATION)
+        return false;
+
+    double dMaxEdgeLength = o.max_edge_length;
+    if (dMaxEdgeLength < 0.0)
+    {
+        SmExtent3d brepBBox;
+        brep->CalculateBoundingBox(brepBBox);
+        double size = brepBBox.GetSize().Length();
+        if (size >= 1.0e15 || size <= 0.0)
+            size = 1.0;
+        dMaxEdgeLength = -0.025 * size * dMaxEdgeLength;
+    }
+
+    const SmContext& crContext = *brep->GetContext();
+    SmTemporaryChangeValue<SmBoolean> sDoingBool(SM_CONST_CAST(SmContext*, &crContext)->GetDoingBooleanRef(), TRUE);
+
+    SmCurveTessDriver sCrvTess(0, o.chord_height_tolerance, o.curve_angle_tolerance_deg, dMaxEdgeLength, 0.0001, FALSE);
+    SmSurfaceTessDriver sSrfTess(o.chord_height_tolerance, o.surface_angle_tolerance_deg, dMaxEdgeLength, 0.0, 0.001,
+                                 o.max_aspect_ratio);
+    SmTess sTess(crContext, sCrvTess, sSrfTess);
+    sTess.SetAdvancingFront(FALSE);
+
+    SmCopyBrepMap sCopyBrepMap;
+    SmBrep* pCopyBrep = new (crContext) SmBrep(*brep, &sCopyBrepMap);
+    SmTArray<SmFace*> copyFaces;
+    pCopyBrep->GetFaces(copyFaces);
+    if (copyFaces.GetSize() != nFaces)
+    {
+        delete pCopyBrep;
+        return false;
+    }
+
+    std::unordered_map<const SmFace*, ULONG> origIndex;
+    origIndex.reserve(nFaces);
+    for (ULONG i = 0; i < nFaces; ++i)
+        origIndex.emplace(origFaces[i], i);
+
+    std::vector<ULONG> copyToOrig(nFaces, 0);
+    for (ULONG i = 0; i < nFaces; ++i)
+    {
+        auto it = origIndex.find(static_cast<SmFace*>(sCopyBrepMap.GetAt(copyFaces[i])));
+        if (it == origIndex.end())
+        {
+            delete pCopyBrep;
+            return false;
+        }
+        copyToOrig[i] = it->second;
+    }
+
+    SmBoolean bFailedFaces = FALSE;
+    SmTArray<SmStatus> sBoundaryStatuses;
+    // SmTess takes ownership of pCopyBrep inside Phase1SetupBrep and deletes it in ~SmTess().
+    if (sTess.Phase1SetupBrep(pCopyBrep, bFailedFaces, NULL, &sBoundaryStatuses) != SM_SUCCESS)
+    {
+        return false;
+    }
+    for (ULONG i = 0; i < sBoundaryStatuses.GetSize(); ++i)
+    {
+        if (sBoundaryStatuses[i] != SM_SUCCESS)
+        {
+            return false;
+        }
+    }
+
+    out.clear();
+    out.resize(nFaces);
+    KernosFlatFaceCollector collector;
+    for (ULONG i = 0; i < nFaces; ++i)
+    {
+        SmFace* pFace = copyFaces[i];
+        if (sTess.Phase2CreateFacePolygons(pFace) != SM_SUCCESS)
+        {
+            out.clear();
+            return false;
+        }
+        collector.beginFace(&out[copyToOrig[i]]);
+        SmStatus outStat = sTess.OutputFacePolygons(pFace, collector, NULL);
+        sTess.Phase3DeleteFacePolygons(pFace);
+        if (outStat != SM_SUCCESS)
+        {
+            out.clear();
+            return false;
+        }
+    }
+
+    return true;
 }
 
 }  // namespace smlibpy

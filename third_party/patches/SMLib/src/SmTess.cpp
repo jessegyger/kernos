@@ -7540,6 +7540,35 @@ SmStatus SmTess::OutputFacePolygons
 
     } // end if SM_PO_CREATE_POLYBREP check
 
+  // Kernos fast path: stream precomputed earcut planar triangles directly to SM_PO_TRIANGLES callback
+  // without allocating any SmPolyBrep / SmPolyFace / SmPolyEdge objects.
+  if (rPolygonOutput.GetOutputType() == SM_PO_TRIANGLES)
+    {
+      auto kernosTriIt = kernosPlanarCache().find(pFPB_PolyBrep);
+      if (kernosTriIt != kernosPlanarCache().end())
+        {
+          const KernosPlanarTriCache &triCache = kernosTriIt->second;
+          const size_t nTris = triCache.triVerts.size() / 3;
+          SmPoint3d pts[3];
+          SmVector3d norms[3];
+          SmPoint2d uvs[3];
+          for (size_t ti = 0; ti < nTris; ++ti)
+            {
+              SmPolyVertex *v0 = triCache.triVerts[ti * 3 + 0];
+              SmPolyVertex *v1 = bReverse ? triCache.triVerts[ti * 3 + 2] : triCache.triVerts[ti * 3 + 1];
+              SmPolyVertex *v2 = bReverse ? triCache.triVerts[ti * 3 + 1] : triCache.triVerts[ti * 3 + 2];
+              ULONG i0 = v0->GetIndexValue();
+              ULONG i1 = v1->GetIndexValue();
+              ULONG i2 = v2->GetIndexValue();
+              pts[0] = sPoints3D[i0]; pts[1] = sPoints3D[i1]; pts[2] = sPoints3D[i2];
+              norms[0] = sNormals3D[i0]; norms[1] = sNormals3D[i1]; norms[2] = sNormals3D[i2];
+              uvs[0] = sPointsUV[i0]; uvs[1] = sPointsUV[i1]; uvs[2] = sPointsUV[i2];
+              SER(rPolygonOutput.OutputPolygon(0, 3, pts, norms, uvs, pSurf, pFace, pOptGfxSet));
+            }
+          return SM_SUCCESS;
+        }
+    }
+
   // if you want quads, that should then be the first option to test RCLxx
   // Look for 4 sided polygons which are coplanar.
   if (rPolygonOutput.GetOutputType() == SM_PO_QUADRALATERALS)

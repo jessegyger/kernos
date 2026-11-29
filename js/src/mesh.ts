@@ -1292,6 +1292,21 @@ function _gridNote(body: _Body, tolerance: number, angle: number, maxEdge: numbe
  * meet.
  */
 export function faceMeshes(shape: Shape | ShapeList<Shape>, tolerance: number | null = null, angle = 15): Mesh[] {
+  if (shape instanceof _Body && k.brep_face_count(shape._brep) > 0) {
+    const tol = tolerance ?? Math.max(shape.bbox().diagonal * 1e-3, 1e-6)
+    if (tol > 0 && angle > 0) {
+      const fast = kernelCall('faceMeshes', () =>
+        ext.face_meshes_fast(shape._brep, {
+          chord_height_tolerance: Number(tol),
+          curve_angle_tolerance_deg: Number(angle),
+          surface_angle_tolerance_deg: Number(angle),
+        }),
+      ) as Array<{ vertices: Float64Array; triangles: Uint32Array; normals: Float32Array | null }> | null
+      if (fast !== null) {
+        return fast.map((m) => new Mesh(m.vertices, m.triangles, m.normals))
+      }
+    }
+  }
   const mesh = _tessellate(shape, tolerance, angle, true)
   try {
     // (a shape of no body of its own is a TypeError there)
