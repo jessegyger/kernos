@@ -350,11 +350,33 @@ std::vector<smlibpy::SeamContact> contacts(const std::vector<Seam>& seams, const
                                            const Turn& turn, bool first)
 {
     std::vector<smlibpy::SeamContact> out;
+    if (seams.empty())
+        return out;
     SmTArray<SmFace*> faces;
     b->GetFaces(faces);
+    const ULONG nFaces = faces.GetSize();
+    if (nFaces == 0)
+        return out;
     std::vector<Analytic> surfaces;
-    for (ULONG i = 0; i < faces.GetSize(); ++i)
-        surfaces.push_back(analytic(faces[i]->GetSurface()));
+    surfaces.reserve(nFaces);
+    struct FaceBox
+    {
+        P lo, hi;
+        bool valid = false;
+    };
+    std::vector<FaceBox> faceBoxes(nFaces);
+    for (ULONG i = 0; i < nFaces; ++i)
+    {
+        SmSurface* srf = faces[i]->GetSurface();
+        surfaces.push_back(analytic(srf));
+        SmExtent3d fb;
+        if (srf && faces[i]->CalculateBoundingBox(fb) == SM_SUCCESS)
+        {
+            faceBoxes[i].lo = P{fb.GetMin().x, fb.GetMin().y, fb.GetMin().z};
+            faceBoxes[i].hi = P{fb.GetMax().x, fb.GetMax().y, fb.GetMax().z};
+            faceBoxes[i].valid = true;
+        }
+    }
     const SmZoneTol3d ztol = SmTol::GetZoneTol3d(b);
     for (const Seam& seam : seams)
     {
@@ -384,8 +406,17 @@ std::vector<smlibpy::SeamContact> contacts(const std::vector<Seam>& seams, const
         for (const P& p : ps)
             lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)},
             hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-        for (ULONG f = 0; f < faces.GetSize(); ++f)
+        const double m = tol + spacing;
+        for (ULONG f = 0; f < nFaces; ++f)
         {
+            if (faceBoxes[f].valid)
+            {
+                const P& fblo = faceBoxes[f].lo;
+                const P& fbhi = faceBoxes[f].hi;
+                if (fblo.x - m > hi.x || fbhi.x + m < lo.x || fblo.y - m > hi.y || fbhi.y + m < lo.y ||
+                    fblo.z - m > hi.z || fbhi.z + m < lo.z)
+                    continue;
+            }
             const Analytic& s = surfaces[f];
             // A face of another kind (a B-spline face: of an imported part, a NURBS copy, a loft) by
             // the kernel's projection, where its box reaches the seam's.
@@ -393,14 +424,10 @@ std::vector<smlibpy::SeamContact> contacts(const std::vector<Seam>& seams, const
             P fl, fh;  // (a free-form face's box, widened by the samples' spacing)
             if (s.kind == Analytic::NONE)
             {
-                SmExtent3d fb;
-                if (!faces[f]->GetSurface() || faces[f]->CalculateBoundingBox(fb) != SM_SUCCESS)
+                if (!faceBoxes[f].valid || !faces[f]->GetSurface())
                     continue;
-                const double m = tol + spacing;
-                fl = P{fb.GetMin().x - m, fb.GetMin().y - m, fb.GetMin().z - m};
-                fh = P{fb.GetMax().x + m, fb.GetMax().y + m, fb.GetMax().z + m};
-                if (fl.x > hi.x || fh.x < lo.x || fl.y > hi.y || fh.y < lo.y || fl.z > hi.z || fh.z < lo.z)
-                    continue;
+                fl = P{faceBoxes[f].lo.x - m, faceBoxes[f].lo.y - m, faceBoxes[f].lo.z - m};
+                fh = P{faceBoxes[f].hi.x + m, faceBoxes[f].hi.y + m, faceBoxes[f].hi.z + m};
                 free.surface = faces[f]->GetSurface();
                 free.domain = free.surface->GetNaturalUVDomain();
             }

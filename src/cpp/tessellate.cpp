@@ -953,7 +953,8 @@ public:
 
 }  // namespace
 
-bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::vector<FlatFaceMesh>& out)
+bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::vector<FlatFaceMesh>& out,
+                                 std::vector<uint8_t>* partialDone = nullptr)
 {
 #define KERNOS_BAIL() return false
 #define KERNOS_BAIL_MSG(m) return false
@@ -970,13 +971,15 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
     if (nFaces == 0)
     {
         out.clear();
+        if (partialDone)
+            partialDone->clear();
         return true;
     }
 
-    enum class AnalyticKind { Plane, Cylinder };
+    enum class AnalyticKind { Plane, Cylinder, Fallback };
     struct AnalyticFaceInfo
     {
-        AnalyticKind kind = AnalyticKind::Plane;
+        AnalyticKind kind = AnalyticKind::Fallback;
         SmPoint3d origin;
         SmVector3d xAxis;
         SmVector3d yAxis;
@@ -986,102 +989,108 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
     };
     std::vector<AnalyticFaceInfo> faceInfos;
     faceInfos.reserve(nFaces);
+    ULONG eligibleCount = 0;
 
-    // Check eligibility: every face must be Plane, Cylinder, or planar/cylindrical SmSurfOfExtrusion.
     for (ULONG i = 0; i < nFaces; ++i)
     {
         SmFace* f = faces[i];
         SmSurface* srf = f ? f->GetSurface() : nullptr;
-        if (!srf)
-            KERNOS_BAIL();
-        const SM_TYPE ty = srf->GetType();
         AnalyticFaceInfo info;
-        if (ty == SmPlane_TYPE)
+        if (srf)
         {
-            const SmAxis2Placement& pos = static_cast<SmPlane*>(srf)->GetPosition();
-            info.kind = AnalyticKind::Plane;
-            info.origin = pos.GetOrigin();
-            info.xAxis = pos.GetXAxis();
-            info.yAxis = pos.GetYAxis();
-            info.zAxis = pos.GetZAxis();
-        }
-        else if (ty == SmCylinder_TYPE || (ty == SmCone_TYPE && static_cast<SmCone*>(srf)->IsCylinder()))
-        {
-            SmCone* cone = static_cast<SmCone*>(srf);
-            info.kind = AnalyticKind::Cylinder;
-            info.origin = cone->GetOrigin();
-            info.xAxis = cone->GetXAxis();
-            info.yAxis = cone->GetYAxis();
-            info.zAxis = cone->GetZAxis();
-            info.radius = cone->GetBotRadius();
-            if (!(info.radius > 1e-9))
-                KERNOS_BAIL();
-        }
-        else if (ty == SmSurfOfExtrusion_TYPE)
-        {
-            SmSurfOfExtrusion* ext = static_cast<SmSurfOfExtrusion*>(srf);
-            SmBSplineCurve* gen = ext->GetGenCurve();
-            SmVector3d dir = ext->GetExtrusionVector();
-            const double dLen = dir.Length();
-            if (!gen || dLen <= 1e-12)
-                KERNOS_BAIL();
-            dir = dir * (1.0 / dLen);
-            if (gen->GetType() == SmLine_TYPE)
+            const SM_TYPE ty = srf->GetType();
+            if (ty == SmPlane_TYPE)
             {
-                SmPoint3d p0;
-                SmVector3d lDir;
-                SmExtent1d dom;
-                SmBoolean io = FALSE;
-                if (static_cast<SmLine*>(gen)->GetCanonical(p0, lDir, &dom, &io) != SM_SUCCESS)
-                    KERNOS_BAIL();
-                const double lLen = lDir.Length();
-                if (lLen <= 1e-12)
-                    KERNOS_BAIL();
-                lDir = lDir * (1.0 / lLen);
-                SmVector3d n = lDir * dir;
-                const double nLen = n.Length();
-                if (nLen <= 1e-6)
-                    KERNOS_BAIL();
-                n = n * (1.0 / nLen);
-                SmVector3d yAx = n * lDir;
-                const double yLen = yAx.Length();
-                if (yLen <= 1e-12)
-                    KERNOS_BAIL();
-                yAx = yAx * (1.0 / yLen);
+                const SmAxis2Placement& pos = static_cast<SmPlane*>(srf)->GetPosition();
                 info.kind = AnalyticKind::Plane;
-                info.origin = p0;
-                info.xAxis = lDir;
-                info.yAxis = yAx;
-                info.zAxis = n;
-                info.useEvalNormal = true;
-            }
-            else if (gen->GetType() == SmCircle_TYPE)
-            {
-                SmCircle* cir = static_cast<SmCircle*>(gen);
-                const SmAxis2Placement& pos = cir->GetPosition();
-                const SmVector3d zAx = pos.GetZAxis();
-                if (std::abs(dot3(dir, zAx)) < 1.0 - 1e-5)
-                    KERNOS_BAIL();
-                info.kind = AnalyticKind::Cylinder;
                 info.origin = pos.GetOrigin();
                 info.xAxis = pos.GetXAxis();
                 info.yAxis = pos.GetYAxis();
-                info.zAxis = zAx;
-                info.radius = cir->GetRadius();
-                if (!(info.radius > 1e-9))
-                    KERNOS_BAIL();
+                info.zAxis = pos.GetZAxis();
             }
-            else
+            else if (ty == SmCylinder_TYPE || (ty == SmCone_TYPE && static_cast<SmCone*>(srf)->IsCylinder()))
             {
-                KERNOS_BAIL_MSG(gen->GetClassString());
+                SmCone* cone = static_cast<SmCone*>(srf);
+                const double r = cone->GetBotRadius();
+                if (r > 1e-9)
+                {
+                    info.kind = AnalyticKind::Cylinder;
+                    info.origin = cone->GetOrigin();
+                    info.xAxis = cone->GetXAxis();
+                    info.yAxis = cone->GetYAxis();
+                    info.zAxis = cone->GetZAxis();
+                    info.radius = r;
+                }
+            }
+            else if (ty == SmSurfOfExtrusion_TYPE)
+            {
+                SmSurfOfExtrusion* ext = static_cast<SmSurfOfExtrusion*>(srf);
+                SmBSplineCurve* gen = ext->GetGenCurve();
+                SmVector3d dir = ext->GetExtrusionVector();
+                const double dLen = dir.Length();
+                if (gen && dLen > 1e-12)
+                {
+                    dir = dir * (1.0 / dLen);
+                    if (gen->GetType() == SmLine_TYPE)
+                    {
+                        SmPoint3d p0;
+                        SmVector3d lDir;
+                        SmExtent1d dom;
+                        SmBoolean io = FALSE;
+                        if (static_cast<SmLine*>(gen)->GetCanonical(p0, lDir, &dom, &io) == SM_SUCCESS)
+                        {
+                            const double lLen = lDir.Length();
+                            if (lLen > 1e-12)
+                            {
+                                lDir = lDir * (1.0 / lLen);
+                                SmVector3d n = lDir * dir;
+                                const double nLen = n.Length();
+                                if (nLen > 1e-6)
+                                {
+                                    n = n * (1.0 / nLen);
+                                    SmVector3d yAx = n * lDir;
+                                    const double yLen = yAx.Length();
+                                    if (yLen > 1e-12)
+                                    {
+                                        yAx = yAx * (1.0 / yLen);
+                                        info.kind = AnalyticKind::Plane;
+                                        info.origin = p0;
+                                        info.xAxis = lDir;
+                                        info.yAxis = yAx;
+                                        info.zAxis = n;
+                                        info.useEvalNormal = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (gen->GetType() == SmCircle_TYPE)
+                    {
+                        SmCircle* cir = static_cast<SmCircle*>(gen);
+                        const SmAxis2Placement& pos = cir->GetPosition();
+                        const SmVector3d zAx = pos.GetZAxis();
+                        const double r = cir->GetRadius();
+                        if (std::abs(dot3(dir, zAx)) >= 1.0 - 1e-5 && r > 1e-9)
+                        {
+                            info.kind = AnalyticKind::Cylinder;
+                            info.origin = pos.GetOrigin();
+                            info.xAxis = pos.GetXAxis();
+                            info.yAxis = pos.GetYAxis();
+                            info.zAxis = zAx;
+                            info.radius = r;
+                        }
+                    }
+                }
             }
         }
-        else
-        {
-            KERNOS_BAIL_MSG(srf->GetClassString());
-        }
+        if (info.kind != AnalyticKind::Fallback)
+            ++eligibleCount;
+        else if (!partialDone)
+            KERNOS_BAIL();
         faceInfos.push_back(info);
     }
+    if (eligibleCount == 0)
+        return false;
 
     // Discretize every unique B-Rep edge ONCE so adjacent faces share bit-for-bit identical 3D vertices.
     SmTArray<SmEdge*> edges;
@@ -1089,23 +1098,24 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
     std::unordered_map<const SmEdge*, std::vector<SmPoint3d>> edgeSamples;
     edgeSamples.reserve(edges.GetSize() * 2);
 
+#define KERNOS_EDGE_SKIP() do { if (partialDone) continue; return false; } while (0)
     for (ULONG ei = 0; ei < edges.GetSize(); ++ei)
     {
         SmEdge* edge = edges[ei];
         if (!edge)
-            KERNOS_BAIL();
+            KERNOS_EDGE_SKIP();
         SmCurve* curve = edge->GetCurve();
         SmVertex* vStart = edge->GetStartVertex();
         SmVertex* vEnd = edge->GetEndVertex();
         if (!curve)
-            KERNOS_BAIL();
+            KERNOS_EDGE_SKIP();
 
         const SM_TYPE cty = curve->GetType();
 
         if (cty == SmLine_TYPE)
         {
             if (!vStart || !vEnd)
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
             edgeSamples.emplace(edge, std::vector<SmPoint3d>{vStart->GetPoint(), vEnd->GetPoint()});
             continue;
         }
@@ -1115,7 +1125,7 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
             SmCircle* cir = static_cast<SmCircle*>(curve);
             const double R = cir->GetRadius();
             if (!(R > 1e-9))
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
             SmExtent1d iv = edge->GetInterval();
             if (iv.GetMax() <= iv.GetMin())
                 iv = curve->GetNaturalInterval();
@@ -1124,20 +1134,20 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
             double deg0 = 0.0, deg1 = 0.0;
             if (cir->ConvertTFromNURBSToSTEP(t0, deg0) != SM_SUCCESS ||
                 cir->ConvertTFromNURBSToSTEP(t1, deg1) != SM_SUCCESS)
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
 
             const bool closed = (vStart == vEnd);
             SmPoint3d pStart, pEnd;
             if (vStart)
                 pStart = vStart->GetPoint();
             else if (curve->EvaluatePoint(t0, pStart) != SM_SUCCESS)
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
             if (vEnd)
                 pEnd = vEnd->GetPoint();
             else if (closed)
                 pEnd = pStart;
             else if (curve->EvaluatePoint(t1, pEnd) != SM_SUCCESS)
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
 
             double sweepDeg = deg1 - deg0;
             if (closed)
@@ -1145,11 +1155,11 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 if (std::abs(sweepDeg) < 1e-3)
                     sweepDeg = 360.0;
                 else if (std::abs(std::abs(sweepDeg) - 360.0) > 1e-2)
-                    KERNOS_BAIL();
+                    KERNOS_EDGE_SKIP();
             }
             else if (std::abs(sweepDeg) < 1e-6)
             {
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
             }
 
             // Verify analytic circle evaluation matches SMLib's curve at the midpoint.
@@ -1159,7 +1169,7 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
             const SmVector3d yAxis = pos.GetYAxis();
             SmPoint3d midRef;
             if (curve->EvaluatePoint(0.5 * (t0 + t1), midRef) != SM_SUCCESS)
-                KERNOS_BAIL();
+                KERNOS_EDGE_SKIP();
             const double midRad = (deg0 + 0.5 * sweepDeg) * (kPi / 180.0);
             const SmPoint3d midCheck = origin + xAxis * (R * std::cos(midRad)) + yAxis * (R * std::sin(midRad));
             if (midCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
@@ -1169,7 +1179,7 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 const double altRad = (deg0 + 0.5 * altSweep) * (kPi / 180.0);
                 const SmPoint3d altCheck = origin + xAxis * (R * std::cos(altRad)) + yAxis * (R * std::sin(altRad));
                 if (altCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
-                    KERNOS_BAIL();
+                    KERNOS_EDGE_SKIP();
                 sweepDeg = altSweep;
             }
 
@@ -1199,9 +1209,10 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
             continue;
         }
 
-        // Non-line/non-circle edge (ellipse, spline, etc.) -> fall back to SMLib tessellator.
-        return false;
+        // Non-line/non-circle edge (ellipse, spline, etc.) -> fall back for adjacent faces.
+        KERNOS_EDGE_SKIP();
     }
+#undef KERNOS_EDGE_SKIP
 
     auto collectLoopPoints = [&](SmLoopuse* lu, std::vector<SmPoint3d>& loopPts) -> bool {
         loopPts.clear();
@@ -1236,16 +1247,19 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
 
     out.clear();
     out.resize(nFaces);
+    if (partialDone)
+        partialDone->assign(nFaces, 0);
 
-    for (ULONG fi = 0; fi < nFaces; ++fi)
-    {
+    auto tessOneFace = [&](ULONG fi) -> bool {
+        const AnalyticFaceInfo& info = faceInfos[fi];
+        if (info.kind == AnalyticKind::Fallback)
+            return false;
         SmFace* f = faces[fi];
         SmFaceuse* fu = f->GetUpwardFaceuse();
         if (!fu)
             KERNOS_BAIL();
         const bool bReverse = (fu->GetShell()->GetRegion() != brep->GetInfiniteRegion());
         SmSurface* srf = f->GetSurface();
-        const AnalyticFaceInfo& info = faceInfos[fi];
         FlatFaceMesh& fm = out[fi];
 
         if (info.kind == AnalyticKind::Plane)
@@ -1381,7 +1395,7 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 fm.normals.push_back(nx); fm.normals.push_back(ny); fm.normals.push_back(nz);
                 fm.normals.push_back(nx); fm.normals.push_back(ny); fm.normals.push_back(nz);
             }
-            continue;
+            return true;
         }
 
         // AnalyticKind::Cylinder: simple 2-end cylinder (full 360° hole/boss or partial cylindrical arc).
@@ -1586,9 +1600,27 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 ++j;
             }
         }
+        return true;
+    };
+
+    bool allDone = true;
+    for (ULONG fi = 0; fi < nFaces; ++fi)
+    {
+        if (tessOneFace(fi))
+        {
+            if (partialDone)
+                (*partialDone)[fi] = 1;
+        }
+        else
+        {
+            out[fi] = FlatFaceMesh{};
+            allDone = false;
+            if (!partialDone)
+                return false;
+        }
     }
 
-    return true;
+    return allDone;
 #undef KERNOS_BAIL
 #undef KERNOS_BAIL_MSG
 }
@@ -1597,8 +1629,11 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
 {
     if (!brep)
         return false;
-    // Kernos zero-copy, zero-edge-split analytic fast path (planes + simple cylinders).
-    if (face_meshes_analytic_direct(brep, o, out))
+    // Kernos zero-copy, zero-edge-split analytic fast path (planes + simple cylinders),
+    // with per-face hybrid fallback so mixed BReps (e.g. filleted solids / imported STEPs)
+    // only run SmTess on their non-analytic faces.
+    std::vector<uint8_t> faceDone;
+    if (face_meshes_analytic_direct(brep, o, out, &faceDone))
         return true;
 
     SmTArray<SmFace*> origFaces;
@@ -1610,18 +1645,14 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
         return true;
     }
 
-    // Only use the zero-PolyBrep fast path when every face is analytic (plane, cylinder, cone,
-    // sphere, torus) and algorithm resolves to grid: guarantees grid_misses_surface and
-    // split_far_edges are not needed.
+    bool hasBSpline = false;
     for (ULONG i = 0; i < nFaces; ++i)
     {
         SmSurface* srf = origFaces[i] ? origFaces[i]->GetSurface() : nullptr;
         if (!srf)
             return false;
-        const SM_TYPE ty = srf->GetType();
-        if (ty != SmPlane_TYPE && ty != SmCylinder_TYPE && ty != SmCone_TYPE && ty != SmSphere_TYPE &&
-            ty != SmTorus_TYPE)
-            return false;
+        if (srf->IsKindOf(SmBSplineSurface_TYPE))
+            hasBSpline = true;
     }
 
     const SmTessAlgorithmType chosen =
@@ -1652,8 +1683,105 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
     SmTess sTess(crContext, sCrvTess, sSrfTess);
     sTess.SetAdvancingFront(FALSE);
 
+    const bool hasPartial = (faceDone.size() == nFaces && out.size() == nFaces);
+    if (hasPartial)
+    {
+        SmTArray<SmFace*> fallbackOrig;
+        std::vector<ULONG> fallbackIndices;
+        std::vector<bool> fallbackOrigRev;
+        for (ULONG i = 0; i < nFaces; ++i)
+        {
+            if (faceDone[i])
+                continue;
+            SmFace* f = origFaces[i];
+            SmFaceuse* fu = f ? f->GetUpwardFaceuse() : nullptr;
+            if (!fu)
+                continue;
+            fallbackOrig.Add(f);
+            fallbackIndices.push_back(i);
+            fallbackOrigRev.push_back(fu->GetShell()->GetRegion() != brep->GetInfiniteRegion());
+        }
+
+        if (fallbackOrig.GetSize() > 0 && fallbackOrig.GetSize() < nFaces)
+        {
+            SmBrep* pMiniBrep = new (crContext) SmBrep();
+            SmTArray<SmFace*> miniFaces;
+            if (brep->CopyFaces(fallbackOrig, pMiniBrep, &miniFaces, FALSE) == SM_SUCCESS &&
+                miniFaces.GetSize() == fallbackOrig.GetSize())
+            {
+                if (hasBSpline)
+                    move_trims_into_domains(pMiniBrep);
+                SmBoolean bMiniFailed = FALSE;
+                SmTArray<SmStatus> sMiniStatuses;
+                // SmTess takes ownership of pMiniBrep inside Phase1SetupBrep and deletes it in ~SmTess().
+                if (sTess.Phase1SetupBrep(pMiniBrep, bMiniFailed, NULL, &sMiniStatuses) == SM_SUCCESS)
+                {
+                    bool allStatusesOk = true;
+                    for (ULONG i = 0; i < sMiniStatuses.GetSize(); ++i)
+                    {
+                        if (sMiniStatuses[i] != SM_SUCCESS)
+                        {
+                            allStatusesOk = false;
+                            break;
+                        }
+                    }
+                    if (allStatusesOk)
+                    {
+                        KernosFlatFaceCollector collector;
+                        bool miniOk = true;
+                        for (ULONG i = 0; i < miniFaces.GetSize(); ++i)
+                        {
+                            SmFace* pFace = miniFaces[i];
+                            const ULONG oi = fallbackIndices[i];
+                            SmFaceuse* mfu = pFace ? pFace->GetUpwardFaceuse() : nullptr;
+                            const bool miniRev = mfu && (mfu->GetShell()->GetRegion() != pMiniBrep->GetInfiniteRegion());
+                            if (sTess.Phase2CreateFacePolygons(pFace) != SM_SUCCESS)
+                            {
+                                miniOk = false;
+                                break;
+                            }
+                            collector.beginFace(&out[oi]);
+                            SmStatus outStat = sTess.OutputFacePolygons(pFace, collector, NULL);
+                            sTess.Phase3DeleteFacePolygons(pFace);
+                            if (outStat != SM_SUCCESS)
+                            {
+                                miniOk = false;
+                                break;
+                            }
+                            if (miniRev != fallbackOrigRev[i])
+                            {
+                                FlatFaceMesh& fm = out[oi];
+                                for (size_t t = 0; t + 2 < fm.triangles.size(); t += 3)
+                                    std::swap(fm.triangles[t + 1], fm.triangles[t + 2]);
+                                for (size_t n = 0; n < fm.normals.size(); ++n)
+                                    fm.normals[n] = -fm.normals[n];
+                            }
+                        }
+                        if (miniOk)
+                            return true;
+                    }
+                }
+                else
+                {
+                    // Phase1SetupBrep already owns pMiniBrep on entry in SMLib, do not double-delete
+                }
+            }
+            else
+            {
+                delete pMiniBrep;
+            }
+            // Fall through to full-BRep SmTess if mini-BRep extraction failed
+            out.clear();
+        }
+    }
+
+    SmTess sFullTess(crContext, sCrvTess, sSrfTess);
+    sFullTess.SetAdvancingFront(FALSE);
+
     SmCopyBrepMap sCopyBrepMap;
     SmBrep* pCopyBrep = new (crContext) SmBrep(*brep, &sCopyBrepMap);
+    if (hasBSpline)
+        move_trims_into_domains(pCopyBrep);
     SmTArray<SmFace*> copyFaces;
     pCopyBrep->GetFaces(copyFaces);
     if (copyFaces.GetSize() != nFaces)
@@ -1682,7 +1810,7 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
     SmBoolean bFailedFaces = FALSE;
     SmTArray<SmStatus> sBoundaryStatuses;
     // SmTess takes ownership of pCopyBrep inside Phase1SetupBrep and deletes it in ~SmTess().
-    if (sTess.Phase1SetupBrep(pCopyBrep, bFailedFaces, NULL, &sBoundaryStatuses) != SM_SUCCESS)
+    if (sFullTess.Phase1SetupBrep(pCopyBrep, bFailedFaces, NULL, &sBoundaryStatuses) != SM_SUCCESS)
     {
         return false;
     }
@@ -1699,15 +1827,16 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
     KernosFlatFaceCollector collector;
     for (ULONG i = 0; i < nFaces; ++i)
     {
+        const ULONG oi = copyToOrig[i];
         SmFace* pFace = copyFaces[i];
-        if (sTess.Phase2CreateFacePolygons(pFace) != SM_SUCCESS)
+        if (sFullTess.Phase2CreateFacePolygons(pFace) != SM_SUCCESS)
         {
             out.clear();
             return false;
         }
-        collector.beginFace(&out[copyToOrig[i]]);
-        SmStatus outStat = sTess.OutputFacePolygons(pFace, collector, NULL);
-        sTess.Phase3DeleteFacePolygons(pFace);
+        collector.beginFace(&out[oi]);
+        SmStatus outStat = sFullTess.OutputFacePolygons(pFace, collector, NULL);
+        sFullTess.Phase3DeleteFacePolygons(pFace);
         if (outStat != SM_SUCCESS)
         {
             out.clear();
