@@ -1131,13 +1131,11 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 iv = curve->GetNaturalInterval();
             const double t0 = iv.GetMin();
             const double t1 = iv.GetMax();
-            double deg0 = 0.0, deg1 = 0.0;
-            if (cir->ConvertTFromNURBSToSTEP(t0, deg0) != SM_SUCCESS ||
-                cir->ConvertTFromNURBSToSTEP(t1, deg1) != SM_SUCCESS)
+            if (!(t1 > t0))
                 KERNOS_EDGE_SKIP();
 
-            const bool closed = (vStart == vEnd);
-            SmPoint3d pStart, pEnd;
+            const bool closed = (vStart && vEnd && vStart == vEnd);
+            SmPoint3d pStart, pEnd, pMid;
             if (vStart)
                 pStart = vStart->GetPoint();
             else if (curve->EvaluatePoint(t0, pStart) != SM_SUCCESS)
@@ -1148,40 +1146,27 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 pEnd = pStart;
             else if (curve->EvaluatePoint(t1, pEnd) != SM_SUCCESS)
                 KERNOS_EDGE_SKIP();
-
-            double sweepDeg = deg1 - deg0;
-            if (closed)
-            {
-                if (std::abs(sweepDeg) < 1e-3)
-                    sweepDeg = 360.0;
-                else if (std::abs(std::abs(sweepDeg) - 360.0) > 1e-2)
-                    KERNOS_EDGE_SKIP();
-            }
-            else if (std::abs(sweepDeg) < 1e-6)
-            {
+            if (curve->EvaluatePoint(0.5 * (t0 + t1), pMid) != SM_SUCCESS)
                 KERNOS_EDGE_SKIP();
-            }
 
-            // Verify analytic circle evaluation matches SMLib's curve at the midpoint.
-            const SmAxis2Placement& pos = cir->GetPosition();
-            const SmPoint3d origin = pos.GetOrigin();
-            const SmVector3d xAxis = pos.GetXAxis();
-            const SmVector3d yAxis = pos.GetYAxis();
-            SmPoint3d midRef;
-            if (curve->EvaluatePoint(0.5 * (t0 + t1), midRef) != SM_SUCCESS)
-                KERNOS_EDGE_SKIP();
-            const double midRad = (deg0 + 0.5 * sweepDeg) * (kPi / 180.0);
-            const SmPoint3d midCheck = origin + xAxis * (R * std::cos(midRad)) + yAxis * (R * std::sin(midRad));
-            if (midCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
+            // Estimate sweep angle from actual curve points (for subdivision count only).
+            double sweepDeg = 360.0;
+            if (!closed)
             {
-                // Try complementary sweep direction if STEP wrap inverted.
-                const double altSweep = sweepDeg > 0.0 ? (sweepDeg - 360.0) : (sweepDeg + 360.0);
-                const double altRad = (deg0 + 0.5 * altSweep) * (kPi / 180.0);
-                const SmPoint3d altCheck = origin + xAxis * (R * std::cos(altRad)) + yAxis * (R * std::sin(altRad));
-                if (altCheck.DistanceBetween(midRef) > std::max(1e-4, 1e-3 * R))
-                    KERNOS_EDGE_SKIP();
-                sweepDeg = altSweep;
+                const SmPoint3d cOrg = cir->GetPosition().GetOrigin();
+                SmVector3d v0 = pStart - cOrg;
+                SmVector3d vm = pMid - cOrg;
+                SmVector3d v1 = pEnd - cOrg;
+                const double l0 = v0.Length(), lm = vm.Length(), l1 = v1.Length();
+                if (l0 > 1e-9 && lm > 1e-9 && l1 > 1e-9)
+                {
+                    const double c1 = std::max(-1.0, std::min(1.0, dot3(v0, vm) / (l0 * lm)));
+                    const double c2 = std::max(-1.0, std::min(1.0, dot3(vm, v1) / (lm * l1)));
+                    sweepDeg = (std::acos(c1) + std::acos(c2)) * (180.0 / kPi);
+                }
             }
+            if (sweepDeg < 1e-3)
+                sweepDeg = 360.0;
 
             double maxStepDeg = 360.0;
             if (o.curve_angle_tolerance_deg > 0.0)
@@ -1193,17 +1178,26 @@ bool face_meshes_analytic_direct(SmBrep* brep, const TessellateOptions& o, std::
                 if (chordDeg > 1e-3)
                     maxStepDeg = std::min(maxStepDeg, chordDeg);
             }
-            const int minSegs = closed ? 8 : 1;
-            const int segs = std::max(minSegs, static_cast<int>(std::ceil(std::abs(sweepDeg) / std::max(maxStepDeg, 1.0))));
+            const int minSegs = closed ? 8 : 2;
+            const int segs = std::max(minSegs, static_cast<int>(std::ceil(sweepDeg / std::max(maxStepDeg, 1.0))));
 
             std::vector<SmPoint3d> pts;
             pts.reserve(static_cast<size_t>(segs) + 1);
             pts.push_back(pStart);
+            bool evalOk = true;
             for (int k = 1; k < segs; ++k)
             {
-                const double rad = (deg0 + sweepDeg * (static_cast<double>(k) / segs)) * (kPi / 180.0);
-                pts.push_back(origin + xAxis * (R * std::cos(rad)) + yAxis * (R * std::sin(rad)));
+                const double tk = t0 + (t1 - t0) * (static_cast<double>(k) / segs);
+                SmPoint3d pk;
+                if (curve->EvaluatePoint(tk, pk) != SM_SUCCESS)
+                {
+                    evalOk = false;
+                    break;
+                }
+                pts.push_back(pk);
             }
+            if (!evalOk)
+                KERNOS_EDGE_SKIP();
             pts.push_back(pEnd);
             edgeSamples.emplace(edge, std::move(pts));
             continue;
