@@ -1316,6 +1316,31 @@ export function faceMeshes(shape: Shape | ShapeList<Shape>, tolerance: number | 
   }
 }
 
+/**
+ * Tessellate only the requested 0-based face indices of a body (`shape.faces()` order),
+ * returning one Mesh per index in the same order, or `null` if the fast subset path cannot
+ * tessellate them (callers can fall back to `faceMeshes`).
+ */
+export function faceMeshesSubset(
+  shape: Shape,
+  faceIndices: readonly number[],
+  tolerance: number | null = null,
+  angle = 15,
+): Mesh[] | null {
+  if (!(shape instanceof _Body) || faceIndices.length === 0) return []
+  const tol = tolerance ?? Math.max(shape.bbox().diagonal * 1e-3, 1e-6)
+  if (!(tol > 0 && angle > 0)) return null
+  const fast = kernelCall('faceMeshesSubset', () =>
+    ext.face_meshes_subset(shape._brep, Array.from(faceIndices), {
+      chord_height_tolerance: Number(tol),
+      curve_angle_tolerance_deg: Number(angle),
+      surface_angle_tolerance_deg: Number(angle),
+    }),
+  ) as Array<{ vertices: Float64Array; triangles: Uint32Array; normals: Float32Array | null }> | null
+  if (fast === null) return null
+  return fast.map((m) => new Mesh(m.vertices, m.triangles, m.normals))
+}
+
 /** `tessellate`, and where faces of a body have colors of their own (`Face.color`, kernel plan T5),
  * per triangle the color of its face (r, g, b from 0 to 1, NaN for a face without one); null where no
  * face has one. */

@@ -1,6 +1,6 @@
 {
   "name": "@classcad/smlibwasm",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "CAD in JavaScript on the SMLib NURBS kernel, compiled to WebAssembly: smlibpy's API for the web and Node",
   "license": "MIT AND Apache-2.0 AND OFL-1.1",
   "homepage": "https://smlibpy.classcad.ch/docs/javascript",

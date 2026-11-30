@@ -124,8 +124,9 @@ else()
   if(EMSCRIPTEN)
     # The kernel throws in a few places and never catches: with WebAssembly exceptions a
     # binding turns such a throw into a JavaScript error instead of ending the module.
+    # Enable WebAssembly 128-bit SIMD and -O3 for vectorized NURBS/Boolean/tessellation loops.
     foreach(t smlib sm_api)
-      target_compile_options(${t} PUBLIC -fwasm-exceptions)
+      target_compile_options(${t} PUBLIC -fwasm-exceptions -msimd128 -O3)
     endforeach()
   endif()
   if(SMLIBPY_KERNEL_ONLY)

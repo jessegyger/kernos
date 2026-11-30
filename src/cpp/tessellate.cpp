@@ -1841,6 +1841,56 @@ bool face_meshes_fast(SmBrep* brep, const TessellateOptions& o, std::vector<Flat
     return true;
 }
 
+bool face_meshes_subset(SmBrep* brep, const TessellateOptions& o,
+                        const std::vector<uint32_t>& face_indices, std::vector<FlatFaceMesh>& out)
+{
+    if (!brep)
+        return false;
+    out.clear();
+    if (face_indices.empty())
+        return true;
+
+    SmTArray<SmFace*> origFaces;
+    brep->GetFaces(origFaces);
+    const ULONG nFaces = origFaces.GetSize();
+    SmTArray<SmFace*> selected;
+    selected.SetSize(0);
+    for (uint32_t idx : face_indices)
+    {
+        if (idx >= nFaces || !origFaces[idx])
+            return false;
+        selected.Add(origFaces[idx]);
+    }
+
+    const SmContext& crContext = *brep->GetContext();
+    SmBrep* pMiniBrep = new (crContext) SmBrep();
+    SmTArray<SmFace*> miniFaces;
+    if (brep->CopyFaces(selected, pMiniBrep, &miniFaces, FALSE) != SM_SUCCESS ||
+        miniFaces.GetSize() != selected.GetSize())
+    {
+        delete pMiniBrep;
+        return false;
+    }
+
+    // Preserve face orientation flags from the original solid on the copied mini-BRep.
+    for (ULONG i = 0; i < selected.GetSize(); ++i)
+    {
+        SmFaceuse* origFu = selected[i]->GetUpwardFaceuse();
+        SmFaceuse* miniFu = miniFaces[i] ? miniFaces[i]->GetUpwardFaceuse() : nullptr;
+        if (origFu && miniFu)
+        {
+            const bool origRev = (origFu->GetShell()->GetRegion() != brep->GetInfiniteRegion());
+            const bool miniRev = (miniFu->GetShell()->GetRegion() != pMiniBrep->GetInfiniteRegion());
+            if (origRev != miniRev)
+                miniFaces[i]->FlipFaceOrientation();
+        }
+    }
+
+    const bool ok = face_meshes_fast(pMiniBrep, o, out);
+    delete pMiniBrep;
+    return ok && out.size() == face_indices.size();
+}
+
 }  // namespace smlibpy
 
 #ifdef SMLIBPY_PYTHON

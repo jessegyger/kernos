@@ -548,6 +548,40 @@ val face_meshes_fast(uintptr_t b, double chord, double curve_angle, double surfa
     });
 }
 
+val face_meshes_subset(uintptr_t b, val indices_val, double chord, double curve_angle, double surface_angle,
+                       double max_edge_length, double max_aspect_ratio)
+{
+    if (!b)
+        return val::null();
+    return guard([&] {
+        const auto raw = numbers(indices_val);
+        std::vector<uint32_t> face_indices;
+        face_indices.reserve(raw.size());
+        for (double v : raw)
+            face_indices.push_back(static_cast<uint32_t>(v));
+        smlibpy::TessellateOptions o;
+        o.chord_height_tolerance = chord;
+        o.curve_angle_tolerance_deg = curve_angle;
+        o.surface_angle_tolerance_deg = surface_angle;
+        o.max_edge_length = max_edge_length;
+        o.max_aspect_ratio = max_aspect_ratio;
+        o.algorithm = "auto";
+        std::vector<smlibpy::FlatFaceMesh> meshes;
+        if (!smlibpy::face_meshes_subset(brep(b), o, face_indices, meshes))
+            return val::null();
+        val out = val::array();
+        for (const auto& m : meshes)
+        {
+            val item = val::object();
+            item.set("vertices", float64(m.vertices));
+            item.set("triangles", uint32(m.triangles));
+            item.set("normals", m.normals.empty() ? val::null() : float32(m.normals));
+            out.call<void>("push", item);
+        }
+        return out;
+    });
+}
+
 // ---------------------------------------------------------------- sheetmetal
 // Both change the Brep in place.
 val bend(uintptr_t b, double angle, double radius, double k_factor, double thickness, val axis_point, val axis,
@@ -1345,6 +1379,7 @@ EMSCRIPTEN_BINDINGS(smlib_smlibpy)
     function("ext__poly_face_indices", &poly_face_indices);
     function("ext__grid_deviation", &grid_deviation);
     function("ext__face_meshes_fast", &face_meshes_fast);
+    function("ext__face_meshes_subset", &face_meshes_subset);
     function("ext__tag_topology", &tag_topology);
     function("ext__topology_tags", &topology_tags);
     function("ext__set_topology_tags", &set_topology_tags);

@@ -46,6 +46,8 @@ set_target_properties(smlibwasm PROPERTIES
 target_link_options(smlibwasm PRIVATE
   -lembind
   -fwasm-exceptions
+  -msimd128
+  -O3
   -sMODULARIZE=1
   -sEXPORT_ES6=1
   -sEXPORT_NAME=createSmlib

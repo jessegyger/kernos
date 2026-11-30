@@ -3084,10 +3084,20 @@ export class Face extends Shape {
 
   /** Area centroid. For curved faces it may lie off the face; see `interiorPoint`. */
   center(): Vector {
+    const h = this._owner?._h
+    let map = h?.faceCenters
+    if (map) {
+      const hit = map.get(this._f) as Vector | undefined
+      if (hit) return hit
+    } else if (h) {
+      map = new Map()
+      h.faceCenters = map
+    }
     const p = this._measure()
     const a = p.signed_area
-    if (Math.abs(a) < 1e-300) return new Vector(k.face_interior_point(this._f))
-    return new Vector(p.origin).add(new Vector(p.first_moments).div(a))
+    const res = Math.abs(a) < 1e-300 ? new Vector(k.face_interior_point(this._f)) : new Vector(p.origin).add(new Vector(p.first_moments).div(a))
+    map?.set(this._f, res)
+    return res
   }
 
   /** A point guaranteed to lie on the face. */
@@ -3174,8 +3184,19 @@ export class Face extends Shape {
 
   /** The box along the axes around the face. */
   bbox(): BoundBox {
+    const h = this._owner?._h
+    let map = h?.faceBboxes
+    if (map) {
+      const hit = map.get(this._f) as BoundBox | undefined
+      if (hit) return hit
+    } else if (h) {
+      map = new Map()
+      h.faceBboxes = map
+    }
     const [lo, hi] = k.face_bounding_box(this._f, true)
-    return new BoundBox(lo, hi)
+    const box = new BoundBox(lo, hi)
+    map?.set(this._f, box)
+    return box
   }
 
   /** Distance to a point, or to a body (see `Part.distanceTo`). */
@@ -3712,15 +3733,21 @@ export class _Body extends Shape {
   // -- geometry -----------------------------------------------------------------------------
   /** The box along the axes around the body. */
   bbox(): BoundBox {
+    if (this._h.tightBbox) return this._h.tightBbox as BoundBox
     const [lo, hi] = k.brep_bounding_box(this._brep, true)
-    return new BoundBox(lo, hi)
+    const box = new BoundBox(lo, hi)
+    this._h.tightBbox = box
+    return box
   }
 
   /** A box around the body that may be slightly too large; far cheaper than `bbox()` (for
    * overlap tests and size scales). */
   _looseBox(): BoundBox {
+    if (this._h.looseBbox) return this._h.looseBbox as BoundBox
     const [lo, hi] = k.brep_bounding_box(this._brep, false)
-    return new BoundBox(lo, hi)
+    const box = new BoundBox(lo, hi)
+    this._h.looseBbox = box
+    return box
   }
 
   /** Center of mass (centroid) of the shape. */
@@ -5434,7 +5461,11 @@ export class Part extends _Body {
    * not bounded by `accuracy`: the volume can be 300 times worse. A body whose faces are misbuilt
    * can fail it. */
   _kernelProps(accuracy: number): Any {
-    return kernelCall('mass properties', () => ext.brep_properties(this._brep, accuracy, 1.0), 'is the part a closed solid?')
+    if (this._h.quickProps != null) return this._h.quickProps
+    const capped = Number.isFinite(accuracy) ? Math.max(accuracy, 1e-3) : 1e-3
+    const res = kernelCall('mass properties', () => ext.brep_properties(this._brep, capped, 1.0), 'is the part a closed solid?')
+    this._h.quickProps = res
+    return res
   }
 
   /** The volume for a plausibility check with a margin of 1e-3 or more: the measured one if the

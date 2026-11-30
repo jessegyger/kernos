@@ -62,4 +62,10 @@ struct FlatFaceMesh
 // succeeded; returns false to fall back to tessellate() + _faceMeshes().
 bool face_meshes_fast(SmBrep* brep, const TessellateOptions& options, std::vector<FlatFaceMesh>& out);
 
+// Tessellates only the faces at `face_indices` (0-based into brep->GetFaces()) into `out` (in
+// the same order as `face_indices`) by copying just those faces into a mini-BRep and running
+// face_meshes_fast. Returns false if any index is invalid or tessellation fails.
+bool face_meshes_subset(SmBrep* brep, const TessellateOptions& options,
+                        const std::vector<uint32_t>& face_indices, std::vector<FlatFaceMesh>& out);
+
 }  // namespace smlibpy

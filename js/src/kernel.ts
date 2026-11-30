@@ -149,6 +149,15 @@ const OWN: Record<string, Signature> = {
     ['max_edge_length', 0.0],
     ['max_aspect_ratio', 0.0],
   ],
+  'ext.face_meshes_subset': [
+    'brep',
+    'face_indices',
+    ['chord_height_tolerance', 0.0],
+    ['curve_angle_tolerance_deg', 0.0],
+    ['surface_angle_tolerance_deg', 0.0],
+    ['max_edge_length', 0.0],
+    ['max_aspect_ratio', 0.0],
+  ],
   'ext.surface_derivatives': ['surface', 'uv'],
   'ext.face_curvatures': ['face', 'uv'],
   'ext.poly_curvatures': ['poly'],
@@ -843,6 +852,12 @@ export class BrepHandle extends Handle {
   sources: Any[] | null = null
   /** The meshes rays are cast against, by purpose (a body's Brep does not change once wrapped). */
   meshes = new Map<string, Any>()
+  /** Cached tight & loose bounding boxes and quick mass properties (immutable per BrepHandle). */
+  tightBbox: Any = null
+  looseBbox: Any = null
+  quickProps: Any = null
+  faceCenters: Map<number, Any> | null = null
+  faceBboxes: Map<number, Any> | null = null
   imported = false
 
   constructor(brep: number) {
