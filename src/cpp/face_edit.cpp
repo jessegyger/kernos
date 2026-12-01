@@ -964,9 +964,11 @@ FaceEdit edit_faces(const SmBrep* brep, const std::vector<SmFace*>& faces, const
             delete newLine;
             return nullptr;
         }
-        ce->SetCurve(newLine, TRUE, FALSE);
-        if (ce->UpdateDomain() != SM_SUCCESS)
+        if (ce->Replace3DCurve(newLine) != SM_SUCCESS)
+        {
+            delete newLine;
             return nullptr;
+        }
         copyTouchedEdges.insert(ce);
     }
 
@@ -1002,8 +1004,8 @@ FaceEdit edit_faces(const SmBrep* brep, const std::vector<SmFace*>& faces, const
             {
                 if (apl->AdjustSTEPUVDomain(SmExtent2d(SmPoint2d(minU, minV), SmPoint2d(maxU, maxV))) != SM_SUCCESS)
                     return nullptr;
-                ca->SetUVDomain(apl->GetNaturalUVDomain());
             }
+            ca->SetUVDomain(apl->GetNaturalUVDomain());
         }
         else if (surf->GetType() == SmCylinder_TYPE ||
                  (surf->GetType() == SmCone_TYPE && static_cast<const SmCone*>(surf)->IsCylinder()))
