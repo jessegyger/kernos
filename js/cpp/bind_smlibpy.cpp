@@ -927,6 +927,7 @@ val edit_faces(uintptr_t b, val faces, val matrices, val distances, bool grow, d
         d.set("gaps", r.has_gaps ? pair(r.gaps) : val::null());
         d.set("gaps_before", r.has_gaps_before ? pair(r.gaps_before) : val::null());
         d.set("tolerance", r.tolerance);
+        d.set("fast", r.fast);
         if (r.has_restored)
             d.set("restored", static_cast<double>(r.restored));
         d.set("surfaces", static_cast<double>(r.surfaces));

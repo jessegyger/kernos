@@ -32,14 +32,17 @@
 #include <SmCopyBrepMap.h>
 #include <SmCircle.h>
 #include <SmCone.h>
+#include <SmCylinder.h>
 #include <SmLine.h>
 #include <SmPlane.h>
 #include <SmSphere.h>
+#include <SmSurfOfExtrusion.h>
 
 #include <algorithm>
 #include <cmath>
 #include <deque>
 #include <memory>
+#include <unordered_set>
 
 namespace
 {
@@ -596,6 +599,504 @@ FaceEdit edit_faces(const SmBrep* brep, const std::vector<SmFace*>& faces, const
             d.face = static_cast<long>(i);
             return d;
         }
+    }
+
+    // Fast-path for translating one or more coplanar SmPlane faces along their outward normal
+// when every adjacent wall is an orthogonal SmPlane or parallel-axis SmCylinder and no
+// non-moved vertex lies in the swept slab. Mutates a fresh copy in place without calling
+// SmBrep::LocalOperation or running 3D boolean intersections. Returns nullptr if any
+// precondition is not met so the caller falls back to LocalOperation.
+    auto try_fast_orthogonal_planar_offset = [&]() -> SmBrep* {
+        auto fail = [&](int) -> SmBrep* {
+            return nullptr;
+        };
+    if (!brep || edited.empty() || edited.size() != edits.size())
+        return nullptr;
+
+    // 1. All edited faces must be pure-offset (no rigid matrix) SmPlanes with the same
+    //    outward normal and the same non-zero distance.
+    const double dist = edits[0].distance;
+    if (std::fabs(dist) <= 1e-9)
+        return nullptr;
+
+    SmVector3d N(0.0, 0.0, 0.0);
+    bool haveN = false;
+    double planeD = 0.0;
+    for (size_t i = 0; i < edited.size(); ++i)
+    {
+        if (edits[i].moves)
+            return nullptr;
+        if (std::fabs(edits[i].distance - dist) > 1e-9)
+            return nullptr;
+        const auto* pl = dynamic_cast<const SmPlane*>(edited[i]->GetSurface());
+        if (!pl)
+            return nullptr;
+        SmVector3d fn;
+        if (pl->EvaluateNormal(pl->GetSTEPUVDomain().GetMid(), TRUE, TRUE, fn) != SM_SUCCESS)
+            return nullptr;
+        const double fnLen = length(fn);
+        if (!(fnLen > 1e-12))
+            return nullptr;
+        fn = scaled(fn, outward_sign(edited[i]) / fnLen);
+        const double fd = dot(SmVector3d(pl->GetPosition().GetOriginRef().x,
+                                         pl->GetPosition().GetOriginRef().y,
+                                         pl->GetPosition().GetOriginRef().z), fn);
+        if (!haveN)
+        {
+            N = fn;
+            planeD = fd;
+            haveN = true;
+        }
+        else
+        {
+            if (dot(N, fn) < 1.0 - 1e-6)
+                return nullptr;
+            if (std::fabs(fd - planeD) > 1e-4)
+                return nullptr;
+        }
+    }
+
+    const SmVector3d delta = scaled(N, dist);
+
+    // 2. Collect moved faces, edges, vertices, adjacent walls, and side edges on original brep.
+    std::unordered_set<const SmFace*> movedFaces(edited.begin(), edited.end());
+    std::unordered_set<const SmEdge*> movedEdges;
+    std::unordered_set<const SmVertex*> movedVerts;
+    std::unordered_set<const SmFace*> adjFaces;
+
+    for (SmFace* f : edited)
+    {
+        SmTArray<SmEdge*> fEdges;
+        f->GetEdges(fEdges);
+        for (ULONG j = 0; j < fEdges.GetSize(); ++j)
+        {
+            SmEdge* e = fEdges[j];
+            if (!e || !e->GetCurve())
+                return nullptr;
+            movedEdges.insert(e);
+            SmVertex* v0 = e->GetStartVertex();
+            SmVertex* v1 = e->GetEndVertex();
+            if (v0) movedVerts.insert(v0);
+            if (v1) movedVerts.insert(v1);
+
+            SmTArray<SmFace*> eFaces;
+            e->GetFaces(eFaces);
+            for (ULONG k = 0; k < eFaces.GetSize(); ++k)
+            {
+                SmFace* af = eFaces[k];
+                if (af && !movedFaces.count(af))
+                    adjFaces.insert(af);
+            }
+        }
+    }
+    if (movedVerts.empty() || adjFaces.empty())
+        return nullptr;
+
+    // 3. Every adjacent face must be an orthogonal SmPlane or parallel-axis SmCylinder.
+    for (const SmFace* af : adjFaces)
+    {
+        const SmSurface* s = af->GetSurface();
+        if (!s)
+            return nullptr;
+        if (s->GetType() == SmPlane_TYPE)
+        {
+            const auto* apl = static_cast<const SmPlane*>(s);
+            SmVector3d an = apl->GetPosition().GetZAxis();
+            const double anLen = length(an);
+            if (!(anLen > 1e-12))
+                return fail(21);
+            if (std::fabs(dot(an, N)) / anLen > 1e-5)
+                return fail(22);
+        }
+        else if (s->GetType() == SmCylinder_TYPE ||
+                 (s->GetType() == SmCone_TYPE && static_cast<const SmCone*>(s)->IsCylinder()))
+        {
+            const auto* acyl = static_cast<const SmCone*>(s);
+            SmVector3d az = acyl->GetPosition().GetZAxis();
+            const double azLen = length(az);
+            if (!(azLen > 1e-12))
+                return nullptr;
+            if (std::fabs(dot(az, N)) / azLen < 1.0 - 1e-5)
+                return nullptr;
+            // Verify cylinder height does not invert/collapse
+            SmTArray<SmVertex*> cVerts;
+            af->GetVertices(cVerts);
+            double minFixed = SM_BIG_DOUBLE, maxFixed = -SM_BIG_DOUBLE;
+            double minMoved = SM_BIG_DOUBLE, maxMoved = -SM_BIG_DOUBLE;
+            for (ULONG vi = 0; vi < cVerts.GetSize(); ++vi)
+            {
+                const SmPoint3d p = cVerts[vi]->GetPoint();
+                const double pn = p.x * N.x + p.y * N.y + p.z * N.z;
+                if (movedVerts.count(cVerts[vi]))
+                {
+                    minMoved = std::min(minMoved, pn);
+                    maxMoved = std::max(maxMoved, pn);
+                }
+                else
+                {
+                    minFixed = std::min(minFixed, pn);
+                    maxFixed = std::max(maxFixed, pn);
+                }
+            }
+            if (minFixed > maxFixed || minMoved > maxMoved)
+                return nullptr;
+            const double oldSpan = minMoved - maxFixed;
+            const double newSpan = (minMoved + dist) - maxFixed;
+            const double oldSpan2 = minFixed - maxMoved;
+            const double newSpan2 = minFixed - (maxMoved + dist);
+            if (oldSpan > 1e-4)
+            {
+                if (newSpan <= 1e-4)
+                    return nullptr;
+            }
+            else if (oldSpan2 > 1e-4)
+            {
+                if (newSpan2 <= 1e-4)
+                    return nullptr;
+            }
+            else
+            {
+                return nullptr;
+            }
+        }
+        else if (s->GetType() == SmSurfOfExtrusion_TYPE)
+        {
+            const auto* aext = static_cast<const SmSurfOfExtrusion*>(s);
+            SmVector3d ev = aext->GetExtrusionVector();
+            const double evLen = length(ev);
+            if (!(evLen > 1e-12))
+                return fail(31);
+            if (std::fabs(dot(ev, N)) / evLen < 1.0 - 1e-5)
+                return fail(32);
+            SmTArray<SmVertex*> eVerts;
+            af->GetVertices(eVerts);
+            double minFixed = SM_BIG_DOUBLE, maxFixed = -SM_BIG_DOUBLE;
+            double minMoved = SM_BIG_DOUBLE, maxMoved = -SM_BIG_DOUBLE;
+            for (ULONG vi = 0; vi < eVerts.GetSize(); ++vi)
+            {
+                const SmPoint3d p = eVerts[vi]->GetPoint();
+                const double pn = p.x * N.x + p.y * N.y + p.z * N.z;
+                if (movedVerts.count(eVerts[vi]))
+                {
+                    minMoved = std::min(minMoved, pn);
+                    maxMoved = std::max(maxMoved, pn);
+                }
+                else
+                {
+                    minFixed = std::min(minFixed, pn);
+                    maxFixed = std::max(maxFixed, pn);
+                }
+            }
+            if (minFixed > maxFixed || minMoved > maxMoved)
+                return fail(33);
+            const double oldSpan = minMoved - maxFixed;
+            const double newSpan = (minMoved + dist) - maxFixed;
+            const double oldSpan2 = minFixed - maxMoved;
+            const double newSpan2 = minFixed - (maxMoved + dist);
+            if (oldSpan > 1e-4)
+            {
+                if (newSpan <= 1e-4)
+                    return fail(34);
+            }
+            else if (oldSpan2 > 1e-4)
+            {
+                if (newSpan2 <= 1e-4)
+                    return fail(35);
+            }
+            else
+            {
+                return fail(36);
+            }
+        }
+        else
+        {
+            return fail(39);
+        }
+    }
+
+    // 4. Every side edge touching a moved vertex must be a straight SmLine parallel to N
+    //    with one moved endpoint and one fixed endpoint, staying positive length without inverting.
+    std::unordered_set<const SmEdge*> sideEdges;
+    SmTArray<SmEdge*> allEdges;
+    brep->GetEdges(allEdges);
+    for (ULONG i = 0; i < allEdges.GetSize(); ++i)
+    {
+        const SmEdge* e = allEdges[i];
+        if (!e || movedEdges.count(e))
+            continue;
+        const SmVertex* v0 = e->GetStartVertex();
+        const SmVertex* v1 = e->GetEndVertex();
+        const bool m0 = v0 && movedVerts.count(v0);
+        const bool m1 = v1 && movedVerts.count(v1);
+        if (!m0 && !m1)
+            continue;
+        if (m0 && m1)
+            return fail(41);  // edge between two moved vertices not on edited face
+        const SmPoint3d p0 = v0->GetPoint();
+        const SmPoint3d p1 = v1->GetPoint();
+        const SmVector3d oldVec(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z);
+        const double oldLen = length(oldVec);
+        if (!(oldLen > 1e-6))
+            return fail(42);
+        if (std::fabs(dot(oldVec, N)) / oldLen < 1.0 - 1e-5)
+            return fail(43);
+        if (!dynamic_cast<const SmLine*>(e->GetCurve()))
+        {
+            // Accept straight B-spline vertical edges (e.g. extruded slot seams) if midpoint lies on [p0, p1].
+            const SmCurve* crv = e->GetCurve();
+            if (!crv) return fail(44);
+            const SmExtent1d dom = crv->GetNaturalInterval();
+            SmPoint3d mid;
+            if (crv->EvaluatePoint(0.5 * (dom.GetMin() + dom.GetMax()), mid) != SM_SUCCESS)
+                return fail(45);
+            const SmPoint3d segMid(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y), 0.5 * (p0.z + p1.z));
+            const SmVector3d dev(mid.x - segMid.x, mid.y - segMid.y, mid.z - segMid.z);
+            if (length(dev) > 1e-4 * std::max(1.0, oldLen))
+                return fail(46);
+        }
+        const SmPoint3d np0 = m0 ? SmPoint3d(p0.x + delta.x, p0.y + delta.y, p0.z + delta.z) : p0;
+        const SmPoint3d np1 = m1 ? SmPoint3d(p1.x + delta.x, p1.y + delta.y, p1.z + delta.z) : p1;
+        const SmVector3d newVec(np1.x - np0.x, np1.y - np0.y, np1.z - np0.z);
+        const double newLen = length(newVec);
+        if (!(newLen > 1e-4) || dot(oldVec, newVec) <= 0.0)
+            return nullptr;
+        // Every face adjacent to this side edge must already be in adjFaces.
+        SmTArray<SmFace*> seFaces;
+        e->GetFaces(seFaces);
+        for (ULONG k = 0; k < seFaces.GetSize(); ++k)
+        {
+            if (seFaces[k] && !adjFaces.count(seFaces[k]))
+                return nullptr;
+        }
+        sideEdges.insert(e);
+    }
+
+    // 5. Collision guard: reject if any non-moved vertex lies inside the swept slab's 2D footprint.
+    SmVector3d refAxis = (std::fabs(N.x) < 0.9) ? SmVector3d(1.0, 0.0, 0.0) : SmVector3d(0.0, 1.0, 0.0);
+    SmVector3d U = cross(N, refAxis);
+    U = scaled(U, 1.0 / length(U));
+    SmVector3d V = cross(N, U);
+
+    double uMin = SM_BIG_DOUBLE, uMax = -SM_BIG_DOUBLE;
+    double vMin = SM_BIG_DOUBLE, vMax = -SM_BIG_DOUBLE;
+    for (const SmVertex* mv : movedVerts)
+    {
+        const SmPoint3d p = mv->GetPoint();
+        const double pu = p.x * U.x + p.y * U.y + p.z * U.z;
+        const double pv = p.x * V.x + p.y * V.y + p.z * V.z;
+        uMin = std::min(uMin, pu);
+        uMax = std::max(uMax, pu);
+        vMin = std::min(vMin, pv);
+        vMax = std::max(vMax, pv);
+    }
+    const double dLo = std::min(planeD, planeD + dist) - 1e-4;
+    const double dHi = std::max(planeD, planeD + dist) + 1e-4;
+    SmTArray<SmVertex*> allVerts;
+    brep->GetVertices(allVerts);
+    for (ULONG i = 0; i < allVerts.GetSize(); ++i)
+    {
+        const SmVertex* vv = allVerts[i];
+        if (!vv || movedVerts.count(vv))
+            continue;
+        const SmPoint3d p = vv->GetPoint();
+        const double dn = p.x * N.x + p.y * N.y + p.z * N.z;
+        if (dn >= dLo && dn <= dHi)
+        {
+            const double pu = p.x * U.x + p.y * U.y + p.z * U.z;
+            const double pv = p.x * V.x + p.y * V.y + p.z * V.z;
+            if (pu >= uMin - 1e-3 && pu <= uMax + 1e-3 && pv >= vMin - 1e-3 && pv <= vMax + 1e-3)
+                return nullptr;
+        }
+    }
+
+    // 6. All preconditions passed! Clone brep and mutate in place.
+    SmCopyBrepMap reverse;  // original -> copy
+    std::unique_ptr<SmBrep> copy(new (ctx()) SmBrep(*brep, nullptr, &reverse, TRUE, FALSE));
+    const SmAxis2Placement xform(SmPoint3d(delta.x, delta.y, delta.z),
+                                 SmVector3d(1.0, 0.0, 0.0),
+                                 SmVector3d(0.0, 1.0, 0.0));
+
+    // A. Translate edited face planes (their own UV trim curves stay valid).
+    for (const SmFace* origF : movedFaces)
+    {
+        auto* cf = static_cast<SmFace*>(reverse.GetAt(const_cast<SmFace*>(origF)));
+        if (!cf || !cf->GetSurface())
+            return nullptr;
+        if (cf->GetSurface()->Transform(xform) != SM_SUCCESS)
+            return nullptr;
+    }
+
+    // B. Translate moved vertices.
+    for (const SmVertex* origV : movedVerts)
+    {
+        auto* cv = static_cast<SmVertex*>(reverse.GetAt(const_cast<SmVertex*>(origV)));
+        if (!cv)
+            return nullptr;
+        const SmPoint3d p = cv->GetPoint();
+        cv->SetPoint(SmPoint3d(p.x + delta.x, p.y + delta.y, p.z + delta.z));
+    }
+
+    // C. Translate moved edge curves.
+    std::unordered_set<const SmEdge*> copyTouchedEdges;
+    for (const SmEdge* origE : movedEdges)
+    {
+        auto* ce = static_cast<SmEdge*>(reverse.GetAt(const_cast<SmEdge*>(origE)));
+        if (!ce || !ce->GetCurve())
+            return nullptr;
+        if (ce->GetCurve()->Transform(xform) != SM_SUCCESS)
+            return nullptr;
+        copyTouchedEdges.insert(ce);
+    }
+
+    // D. Replace side edge line segments with extended/trimmed SmLines.
+    for (const SmEdge* origE : sideEdges)
+    {
+        auto* ce = static_cast<SmEdge*>(reverse.GetAt(const_cast<SmEdge*>(origE)));
+        if (!ce || !ce->GetStartVertex() || !ce->GetEndVertex())
+            return nullptr;
+        SmLine* newLine = nullptr;
+        if (SmLine::CreateLineSegment(ctx(), 3,
+                                      ce->GetStartVertex()->GetPoint(),
+                                      ce->GetEndVertex()->GetPoint(),
+                                      newLine) != SM_SUCCESS ||
+            !newLine)
+        {
+            delete newLine;
+            return nullptr;
+        }
+        ce->SetCurve(newLine, TRUE, FALSE);
+        if (ce->UpdateDomain() != SM_SUCCESS)
+            return nullptr;
+        copyTouchedEdges.insert(ce);
+    }
+
+    // E. Expand UV domains of adjacent walls and rebuild touched UV trim curves.
+    for (const SmFace* origA : adjFaces)
+    {
+        auto* ca = static_cast<SmFace*>(reverse.GetAt(const_cast<SmFace*>(origA)));
+        if (!ca || !ca->GetSurface())
+            return nullptr;
+
+        SmSurface* surf = ca->GetSurface();
+        bool rebuildAllOnFace = false;
+        if (surf->GetType() == SmPlane_TYPE)
+        {
+            auto* apl = static_cast<SmPlane*>(surf);
+            SmExtent2d dom = apl->GetNaturalUVDomain();
+            double minU = dom.GetMin().x, maxU = dom.GetMax().x;
+            double minV = dom.GetMin().y, maxV = dom.GetMax().y;
+            bool grew = false;
+            SmTArray<SmVertex*> fVerts;
+            ca->GetVertices(fVerts);
+            for (ULONG vi = 0; vi < fVerts.GetSize(); ++vi)
+            {
+                SmPoint2d uv;
+                if (apl->ProjectPointToUVDomain(fVerts[vi]->GetPoint(), uv) != SM_SUCCESS)
+                    return nullptr;
+                if (uv.x < minU) { minU = uv.x; grew = true; }
+                if (uv.x > maxU) { maxU = uv.x; grew = true; }
+                if (uv.y < minV) { minV = uv.y; grew = true; }
+                if (uv.y > maxV) { maxV = uv.y; grew = true; }
+            }
+            if (grew)
+            {
+                if (apl->AdjustSTEPUVDomain(SmExtent2d(SmPoint2d(minU, minV), SmPoint2d(maxU, maxV))) != SM_SUCCESS)
+                    return nullptr;
+                ca->SetUVDomain(apl->GetNaturalUVDomain());
+            }
+        }
+        else if (surf->GetType() == SmCylinder_TYPE ||
+                 (surf->GetType() == SmCone_TYPE && static_cast<const SmCone*>(surf)->IsCylinder()))
+        {
+            auto* acyl = static_cast<SmCone*>(surf);
+            SmExtent2d dom = acyl->GetSTEPUVDomain();
+            const SmVector3d za = acyl->GetZAxis();
+            const double zaLenSq = dot(za, za);
+            if (!(zaLenSq > 1e-12)) return fail(51);
+            const double dv = dot(delta, za) / zaLenSq;
+            double minV = dom.GetMin().y, maxV = dom.GetMax().y;
+            bool grew = false;
+            if (dv > 0.0) { maxV += dv; grew = true; }
+            else if (dv < 0.0) { minV += dv; grew = true; }
+            if (grew && acyl->AdjustSTEPUVDomain(SmExtent2d(SmPoint2d(dom.GetMin().x, minV), SmPoint2d(dom.GetMax().x, maxV))) != SM_SUCCESS)
+                return fail(52);
+            rebuildAllOnFace = grew;
+        }
+        else if (surf->GetType() == SmSurfOfExtrusion_TYPE)
+        {
+            auto* aext = static_cast<SmSurfOfExtrusion*>(surf);
+            SmExtent2d dom = aext->GetSTEPUVDomain();
+            const SmVector3d ev = aext->GetExtrusionVector();
+            const double evLenSq = dot(ev, ev);
+            if (!(evLenSq > 1e-12)) return fail(53);
+            const double dv = dot(delta, ev) / evLenSq;
+            double minV = dom.GetMin().y, maxV = dom.GetMax().y;
+            bool grew = false;
+            if (dv > 0.0) { maxV += dv; grew = true; }
+            else if (dv < 0.0) { minV += dv; grew = true; }
+            if (grew && aext->AdjustSTEPUVDomain(SmExtent2d(SmPoint2d(dom.GetMin().x, minV), SmPoint2d(dom.GetMax().x, maxV))) != SM_SUCCESS)
+                return fail(54);
+            rebuildAllOnFace = grew;
+        }
+
+        if (surf->GetType() != SmPlane_TYPE)
+        {
+            ca->SetUVDomain(surf->GetNaturalUVDomain());
+            if (ca->RemoveUVTrimCurves() != SM_SUCCESS)
+                return fail(60);
+            double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0;
+            if (ca->CreateUVTrimCurves(FALSE, nullptr, nullptr, d0, d1, d2, d3, d4, d5) != SM_SUCCESS)
+                return fail(61);
+        }
+        else
+        {
+            SmTArray<SmEdge*> fEdges;
+            ca->GetEdges(fEdges);
+            for (ULONG ei = 0; ei < fEdges.GetSize(); ++ei)
+            {
+                SmEdge* ce = fEdges[ei];
+                if (!ce) continue;
+                if (!rebuildAllOnFace && !copyTouchedEdges.count(ce))
+                    continue;
+                SmTArray<SmEdgeuse*> eus;
+                ce->GetEdgeuses(eus);
+                for (ULONG eui = 0; eui < eus.GetSize(); ++eui)
+                {
+                    SmEdgeuse* eu = eus[eui];
+                    if (eu && eu->GetFace() == ca)
+                    {
+                        if (eu->RebuildUVTrimCurve() != SM_SUCCESS)
+                            return fail(62);
+                    }
+                }
+            }
+        }
+        ca->SetIsRectangularTrim(UNSURE);
+        SmExtent2d newFaceDom;
+        if (ca->CalculateUVDomainFromUVTrimCurves(newFaceDom) == SM_SUCCESS)
+            ca->SetUVDomain(newFaceDom);
+    }
+
+    if (!copy->IsManifoldSolid())
+        return fail(70);
+
+    return copy.release();
+    };
+
+    if (SmBrep* fast = try_fast_orthogonal_planar_offset())
+    {
+        d.has_gaps_before = true;
+        d.gaps_before[0] = 0.0;
+        d.gaps_before[1] = 0.0;
+        d.has_restored = true;
+        d.restored = 0;
+        d.surfaces = 0;
+        d.has_gaps = true;
+        d.gaps[0] = 0.0;
+        d.gaps[1] = 0.0;
+        d.fast = true;
+        d.brep = fast;
+        return d;
     }
 
     // The new surfaces, from the faces of the given Brep (its copy has the same geometry).

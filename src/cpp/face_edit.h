@@ -32,6 +32,7 @@ struct FaceEdit
     long restored = 0;
     long surfaces = 0;             // the number of faces around the edited ones that got their cone or
                                    // cylinder back (LocalOperation extends them on surfaces of its own)
+    bool fast = false;             // true when orthogonal planar fast-path mutated a clean copy directly
 };
 
 // Gives each of `faces` a new surface: its own moved by a rigid motion (`matrices`: 16 numbers per

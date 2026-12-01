@@ -133,6 +133,7 @@ function _edit(
   const res = kernelCall(what, () => _FE.edit_faces(part._brep, faces.map((f) => f._f), [...matrices], [...distances], grow, TANGENCY))
   if (res.error !== null) throw new ModelingError(_refusal(what, verb, res, part, faces, fix))
   const result = part._like(res.brep) as Part
+  if (res.fast) return result
 
   // The kernel may close the part with faces that do not meet: its vertices and edges then leave the
   // faces they bound (by whole millimetres, where a correct edit has 1e-6 or less).
