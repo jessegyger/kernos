@@ -6203,20 +6203,23 @@ export class Part extends _Body {
     return out
   }
 
-  /** Reject rounds that cannot fit: on a face, two edges running alongside each other must be
-   * further apart than their setbacks. (The kernel does not always notice and may return an
-   * invalid solid.) */
-  /** Reject rounds that cannot fit: on a face, two edges running alongside each other must be further
-   * apart than their setbacks. Returns how much of the room the setbacks take where they come closest
-   * (0 where no edges run alongside): above `_NEAR_LIMIT` the result's gaps are measured (see
-   * `_checkVolumeChange`). */
-  _checkRoundSizes(edges: readonly Edge[], setbacks: readonly (number | Map<string, number>)[], what: string, sizeName: string): number {
+  /** Measure how close rounds come to neighbouring edges on each face. Instead of rejecting
+   * immediately (which would block valid kernel rollovers or rolling-ball fallbacks), returns
+   * `{ fill, overlapError }` so the caller can enforce strict gap checks on the result and report
+   * the exact setback limit if the kernel cannot build a valid solid. */
+  _checkRoundSizes(
+    edges: readonly Edge[],
+    setbacks: readonly (number | Map<string, number>)[],
+    what: string,
+    sizeName: string,
+  ): { fill: number; overlapError: string | null } {
     // (a setback is one for both faces of an edge, or one per face, by the face's identity: an asymmetric chamfer)
     const on = (setback: number | Map<string, number>, f: Face): number =>
       typeof setback === 'number' ? setback : setback.get(f._identity()) ?? Math.max(...setback.values())
     const setbackOf = new Map<string, number | Map<string, number>>()
     edges.forEach((e, i) => setbackOf.set(e._identity(), setbacks[i]))
     let fill = 0
+    let overlapError: string | null = null
     edges.forEach((e, i) => {
       const s = setbacks[i]
       const ends = new Set(e.vertices().map((v) => v._identity()))
@@ -6237,14 +6240,14 @@ export class Part extends _Body {
           if (Math.max(...dists) > 1.5 * Math.max(near, 1e-12)) continue // not running alongside
           fill = Math.max(fill, total / Math.max(near, 1e-12))
           if (near >= total - 1e-9) continue // far enough
-          const limit = setbackOf.has(g._identity()) ? near / 2 : near
-          throw new ModelingError(
-            `${what}: the ${sizeName} is too large; the rounds on edges ${_formatG(near, 4)} apart would overlap (largest possible setback here: ${_formatG(limit, 4)})`,
-          )
+          if (overlapError === null) {
+            const limit = setbackOf.has(g._identity()) ? near / 2 : near
+            overlapError = `${what}: the ${sizeName} is too large; the rounds on edges ${_formatG(near, 4)} apart would overlap (largest possible setback here: ${_formatG(limit, 4)})`
+          }
         }
       }
     })
-    return fill
+    return { fill, overlapError }
   }
 
   /**
@@ -6472,7 +6475,8 @@ export class Part extends _Body {
       constant = given[0] // (a constant law: a constant radius)
     } else if (perEdge) radii = perEdge
     else radii = new Array(sel.length).fill(Number(radius))
-    const nearLimit = this._checkRoundSizes(sel, sel.map((e, i) => Part._setback(e, radii[i])), 'fillet', 'radius') > _NEAR_LIMIT
+    const roundCheck = this._checkRoundSizes(sel, sel.map((e, i) => Part._setback(e, radii[i])), 'fillet', 'radius')
+    const nearLimit = roundCheck.fill > _NEAR_LIMIT || roundCheck.overlapError !== null
     if (mitre) _requireMitredCorners('fillet', sel)
     let setBack = 0
     let cornerVolume = 0
@@ -6570,7 +6574,25 @@ export class Part extends _Body {
       }
       return result
     }
-    return _withFinerRounds(attempt)
+    try {
+      return _withFinerRounds(attempt)
+    } catch (e) {
+      if (!(e instanceof ModelingError) || _isCrash(e)) throw _crashOf(e)
+      // Fallback for multi-face / feature-eating convex fillets on straight edges between planes
+      // (e.g. a corner fillet rolling across serrated teeth or a narrow step where SMLib's
+      // SmFilletCorner gives up): cut each corner with an exact rolling-ball spandrel prism and
+      // validate strict manifold closure and volume bounds.
+      if (cont === null && !varies && !setBack && !mitre) {
+        const rolled = this._applyPrismFillets(sel, radii, fullness)
+        if (rolled !== null) return rolled
+      }
+      if (roundCheck.overlapError !== null) {
+        const error = new ModelingError(roundCheck.overlapError)
+        ;(error as Any).cause = e
+        throw error
+      }
+      throw e
+    }
   }
 
   /**
@@ -6720,7 +6742,8 @@ export class Part extends _Body {
         setbacks.push(length)
       }
     }
-    const nearLimit = this._checkRoundSizes(sel, setbacks, 'chamfer', 'length') > _NEAR_LIMIT
+    const roundCheck = this._checkRoundSizes(sel, setbacks, 'chamfer', 'length')
+    const nearLimit = roundCheck.fill > _NEAR_LIMIT || roundCheck.overlapError !== null
     if (mitre) _requireMitredCorners('chamfer', sel)
     const hint = 'the length may be too large for the selected edges'
     // (the volume bound of a bevel is its triangle, half the product of its setbacks)
@@ -6829,18 +6852,30 @@ export class Part extends _Body {
         return result
       }
     }
-    const everything = sel.map((_, i) => i)
-    const cones = this._conicalBevels(sel, setbacks)
-    if (cones.size) {
-      // the kernel's bevels of the other edges, then the exact ones; where one of those does not take what
-      // it should (other material in its way), the kernel bevels all
-      const rest = everything.filter((i) => !cones.has(i))
-      const result = rest.length ? bevel(rest) : this._like(this._copyBrep())
-      const applied = result._appliedBevels([...cones.values()])
-      if (applied !== null) return applied
+    const runBevel = (): Part => {
+      const everything = sel.map((_, i) => i)
+      const cones = this._conicalBevels(sel, setbacks)
+      if (cones.size) {
+        // the kernel's bevels of the other edges, then the exact ones; where one of those does not take what
+        // it should (other material in its way), the kernel bevels all
+        const rest = everything.filter((i) => !cones.has(i))
+        const result = rest.length ? bevel(rest) : this._like(this._copyBrep())
+        const applied = result._appliedBevels([...cones.values()])
+        if (applied !== null) return applied
+        return bevel(everything)
+      }
       return bevel(everything)
     }
-    return bevel(everything)
+    try {
+      return runBevel()
+    } catch (e) {
+      if (e instanceof ModelingError && !_isCrash(e) && roundCheck.overlapError !== null) {
+        const error = new ModelingError(roundCheck.overlapError)
+        ;(error as Any).cause = e
+        throw error
+      }
+      throw e
+    }
   }
 
   /**
@@ -6891,6 +6926,160 @@ export class Part extends _Body {
     }
     const area = 0.5 * a.sub(c).cross(b.sub(c)).length
     return [tool, area * e.length]
+  }
+
+  /**
+   * Build rolling-ball spandrel cutter(s) for a convex straight edge `edges[i]` between two planar
+   * faces with circular fillet radius `radius`. Used as a fallback when SMLib's native corner solver
+   * fails (e.g. a fillet rolling across serrated teeth or multiple adjacent faces). Returns
+   * `[primaryCutter, backupCutter, maxSpandrelVolume]` or `null` if the edge is not eligible.
+   */
+  _prismFillet(edges: readonly Edge[], i: number, radius: number): [Part, Part | null, number] | null {
+    const e = edges[i]
+    const fs = [...e.faces()]
+    if (e.geomType !== 'line' || fs.length !== 2 || !fs.every((f) => f.isPlanar) || e.convexity !== 'convex') return null
+    const others = new Set(edges.filter((_, j) => j !== i).map((g) => g._identity()))
+    for (const v of e.vertices()) {
+      if (v.edges().some((g) => others.has(g._identity()))) return null
+    }
+    const c = e.start
+    const t = e.end.sub(e.start).normalized()
+    const n0 = fs[0].normalAt(c)
+    const n1 = fs[1].normalAt(c)
+    const theta = _radians(n0.angleTo(n1))
+    if (!(theta > 1e-3 && theta < Math.PI - 1e-3)) return null
+    const s = radius * Math.tan(theta / 2)
+    const w0raw = n0.cross(t).normalized()
+    const w0 = w0raw.dot(n1) > 0 ? w0raw.neg() : w0raw
+    const w1raw = n1.cross(t).normalized()
+    const w1 = w1raw.dot(n0) > 0 ? w1raw.neg() : w1raw
+    // Both rolling-ball tangent lines (at setback `s` along w0 and w1) must land on solid
+    // material of the part somewhere along the edge — otherwise the radius overshoots the
+    // entire body (e.g. R=25 on a 20 mm cube) rather than rolling over a local step or tooth.
+    const tangentTouchesSolid = (w: Vector, n: Vector): boolean => {
+      for (const frac of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        const pt = e.pointAt(frac).add(w.mul(s)).sub(n.mul(0.05))
+        try {
+          if (this.classify(pt)[0] === 'inside') return true
+        } catch {
+          // try next sample
+        }
+      }
+      return false
+    }
+    if (!tangentTouchesSolid(w0, n0) || !tangentTouchesSolid(w1, n1)) return null
+    const p0 = c.add(w0.mul(s))
+    const p1 = c.add(w1.mul(s))
+    const center = p0.sub(n0.mul(radius))
+    const midDir = n0.add(n1).normalized()
+    const arcMid = center.add(midDir.mul(radius))
+    const pad = Math.max(radius * 1.5, s * 1.5)
+    const cornerOut = c.add(midDir.mul(pad * 2))
+    const x = w0
+    const y = t.cross(x)
+
+    // Only extend past an end of the edge when open air lies beyond that end (never gouge into a step/flange).
+    const maxMargin = Math.min(0.5, Math.max(0.05, 0.15 * e.length))
+    const inwardBisector = w0.add(w1).normalized().mul(Math.min(s * 0.25, 0.2))
+    const endMargin = (pt: Vector, outDir: Vector): number => {
+      try {
+        const probeOuter = pt.add(outDir.mul(0.05))
+        const probeInner = pt.add(inwardBisector).add(outDir.mul(0.05))
+        if (this.classify(probeOuter)[0] === 'outside' && this.classify(probeInner)[0] === 'outside') {
+          return maxMargin
+        }
+      } catch {
+        // conservative: don't extend if classification fails
+      }
+      return 0
+    }
+    const marginStart = endMargin(e.start, t.neg())
+    const marginEnd = endMargin(e.end, t)
+    const totalLen = e.length + marginStart + marginEnd
+    const plane = new Plane(c.sub(t.mul(marginStart)), x, t)
+    const loc = (p: Vector): [number, number, number] => [p.sub(c).dot(x), p.sub(c).dot(y), 0]
+
+    const makeCutter = (extDeg: number): Part | null => {
+      try {
+        let a0 = p0
+        let a1 = p1
+        if (extDeg > 0) {
+          const ang = _radians(extDeg)
+          const ca = Math.cos(ang)
+          const sa = Math.sin(ang)
+          a0 = center.add(n0.mul(ca).add(w0.mul(sa)).mul(radius))
+          a1 = center.add(n1.mul(ca).add(w1.mul(sa)).mul(radius))
+        }
+        const b0 = a0.add(n0.mul(pad))
+        const b1 = a1.add(n1.mul(pad))
+        const wire = Wire._raw([
+          ThreePointArc(loc(a0), loc(arcMid), loc(a1)),
+          Line(loc(a1), loc(b1)),
+          Line(loc(b1), loc(cornerOut)),
+          Line(loc(cornerOut), loc(b0)),
+          Line(loc(b0), loc(a0)),
+        ])
+        return Sketch._fromWires([wire], Plane.XY).on(plane).extrude(totalLen) as Part
+      } catch (err) {
+        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+        return null
+      }
+    }
+
+    const primary = makeCutter(0)
+    if (!primary) return null
+    const backup = makeCutter(2)
+    const spandrelArea = radius * radius * (Math.tan(theta / 2) - theta / 2)
+    return [primary, backup, spandrelArea * e.length]
+  }
+
+  /**
+   * Apply Boolean rolling-ball fillets to all eligible straight convex edges in `sel` (after rounding
+   * any non-eligible edges natively if present). Returns `null` if any edge cannot be cleanly cut
+   * into a strictly valid solid within its theoretical spandrel volume bound.
+   */
+  _applyPrismFillets(sel: readonly Edge[], radii: readonly number[], fullness: number): Part | null {
+    const cutters = new Map<number, [Part, Part | null, number]>()
+    for (let i = 0; i < sel.length; i++) {
+      const built = this._prismFillet(sel, i, radii[i])
+      if (built !== null) cutters.set(i, built)
+    }
+    if (cutters.size === 0) return null
+    const restIndices = sel.map((_, i) => i).filter((i) => !cutters.has(i))
+    let cur: Part
+    if (restIndices.length > 0) {
+      try {
+        cur = this.fillet(
+          restIndices.map((i) => sel[i]),
+          restIndices.map((i) => radii[i]),
+          { propagate: false, fullness },
+        )
+      } catch {
+        return null
+      }
+    } else {
+      cur = this._like(this._copyBrep())
+    }
+    for (const [primary, backup, maxVol] of cutters.values()) {
+      const before = Number(cur._props(1e-6).volume)
+      let after: Part | null = null
+      for (const tool of backup ? [primary, backup] : [primary]) {
+        try {
+          const candidate = cur.cut(tool)
+          if (candidate._solidProblem(null, true) !== null) continue
+          const took = before - Number(candidate._props(1e-6).volume)
+          if (took > 1e-7 && took <= maxVol * 1.02 + 1e-4 * before) {
+            after = candidate
+            break
+          }
+        } catch (err) {
+          if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+        }
+      }
+      if (after === null) return null
+      cur = after
+    }
+    return cur
   }
 
   /**
