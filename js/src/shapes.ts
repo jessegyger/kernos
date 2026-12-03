@@ -8452,11 +8452,16 @@ function _roundVolumeBound(edges: readonly Edge[], sizes: readonly number[], sha
     if (kind !== 'line' && kind !== 'circle') return null
     const fs = e.faces()
     if (fs.length !== 2) return null
+    if (fs[0].geomType !== 'plane' || fs[1].geomType !== 'plane') return null
     if (_runsOn(e, rounded)) return null
-    const p = e.center()
     let theta: number
     try {
-      theta = _radians(fs[0].normalAt(p).angleTo(fs[1].normalAt(p)))
+      theta = Math.max(
+        ...[0.25, 0.5, 0.75].map((t) => {
+          const pt = e.pointAt(t)
+          return _radians(fs[0].normalAt(pt).angleTo(fs[1].normalAt(pt)))
+        }),
+      )
     } catch (err) {
       if (!(err instanceof KernelError || _isValueError(err)) || _isCrash(err)) throw _crashOf(err)
       return null
@@ -8474,6 +8479,9 @@ function _roundVolumeBound(edges: readonly Edge[], sizes: readonly number[], sha
     }
     let length = e.length
     if (kind === 'circle') length *= 1 + setback / e.radius // the round's centroid runs at most this far out
+    const slant = _endSlantExtension(e, setback, rounded)
+    if (slant === null) return null
+    length += slant
     total += area * length
     for (const v of e.vertices()) {
       const key = `${v.point.x},${v.point.y},${v.point.z}` // not the vertex's identity: a dropped vertex's number is reused
@@ -8484,6 +8492,31 @@ function _roundVolumeBound(edges: readonly Edge[], sizes: readonly number[], sha
   let extra = 0
   for (const [key, c] of corner) if ((count.get(key) ?? 0) > 1) extra += 0.1 * c ** 3
   return 1.1 * total + extra
+}
+
+/** Extra sweep length along `e` where an unrounded neighbor meets a vertex at an acute
+ * angle (< 90 deg, i.e. a slanted/beveled end face). Returns null for near-tangent ends. */
+function _endSlantExtension(e: Edge, setback: number, rounded: Set<string>): number | null {
+  let ext = 0
+  for (const v of e.vertices()) {
+    const own = _leaving(e, v.point)
+    let vExt = 0
+    for (const g of v.edges()) {
+      if (rounded.has(g._identity())) continue
+      if (g.geomType !== 'line') return null
+      for (const a of own) {
+        for (const b of _leaving(g, v.point)) {
+          const dot = a.dot(b)
+          if (dot > 0.95) return null
+          if (dot > 1e-3) {
+            vExt = Math.max(vExt, Math.min(4 * setback, (setback * dot) / Math.sqrt(Math.max(1 - dot * dot, 1e-4))))
+          }
+        }
+      }
+    }
+    ext += vExt
+  }
+  return ext
 }
 
 /** True if `e` runs on past one of its ends into an edge that is not rounded: one that leaves the

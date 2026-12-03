@@ -7556,11 +7556,15 @@ def _round_volume_bound(edges: list[Edge], sizes: list[float], shape: str) -> fl
         fs = e.faces()
         if len(fs) != 2:
             return None
+        if fs[0].geom_type != "plane" or fs[1].geom_type != "plane":
+            return None
         if _runs_on(e, rounded):
             return None
-        p = e.center()
         try:
-            theta = math.radians(fs[0].normal_at(p).angle_to(fs[1].normal_at(p)))
+            theta = max(
+                math.radians(fs[0].normal_at(e.point_at(t)).angle_to(fs[1].normal_at(e.point_at(t))))
+                for t in (0.25, 0.5, 0.75)
+            )
         except (KernelError, ValueError):
             return None
         theta = min(max(theta, 1e-6), math.pi - 1e-6)
@@ -7576,6 +7580,10 @@ def _round_volume_bound(edges: list[Edge], sizes: list[float], shape: str) -> fl
         length = e.length
         if kind == "circle":
             length *= 1.0 + setback / e.radius  # the round's centroid runs at most this far out
+        slant = _end_slant_extension(e, setback, rounded)
+        if slant is None:
+            return None
+        length += slant
         total += area * length
         for v in e.vertices():
             key = v.point.to_tuple()  # not v._identity(): a dropped vertex wrapper's id is reused
@@ -7583,6 +7591,29 @@ def _round_volume_bound(edges: list[Edge], sizes: list[float], shape: str) -> fl
             count[key] = count.get(key, 0) + 1
     extra = sum(0.1 * corner[key] ** 3 for key in corner if count[key] > 1)
     return 1.1 * total + extra
+
+
+def _end_slant_extension(e: Edge, setback: float, rounded: set[Any]) -> float | None:
+    """Extra sweep length along ``e`` where an unrounded neighbor meets a vertex at an acute
+    angle (< 90 deg, i.e. a slanted/beveled end face). Returns None for near-tangent ends."""
+    ext = 0.0
+    for v in e.vertices():
+        own = _leaving(e, v.point)
+        v_ext = 0.0
+        for g in v.edges():
+            if g._identity() in rounded:
+                continue
+            if g.geom_type != "line":
+                return None
+            for a in own:
+                for b in _leaving(g, v.point):
+                    dot = a.dot(b)
+                    if dot > 0.95:
+                        return None
+                    if dot > 1e-3:
+                        v_ext = max(v_ext, min(4.0 * setback, setback * dot / math.sqrt(max(1.0 - dot * dot, 1e-4))))
+        ext += v_ext
+    return ext
 
 
 def _runs_on(e: Edge, rounded: set[Any]) -> bool:
