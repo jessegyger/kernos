@@ -1291,8 +1291,13 @@ function _gridNote(body: _Body, tolerance: number, angle: number, maxEdge: numbe
  * own (copied out of the body) get theirs this way, and the faces share the points where they
  * meet.
  */
-export function faceMeshes(shape: Shape | ShapeList<Shape>, tolerance: number | null = null, angle = 15): Mesh[] {
-  if (shape instanceof _Body && k.brep_face_count(shape._brep) > 0) {
+export function faceMeshes(
+  shape: Shape | ShapeList<Shape>,
+  tolerance: number | null = null,
+  angle = 15,
+  options?: { watertight?: boolean },
+): Mesh[] {
+  if (!options?.watertight && shape instanceof _Body && k.brep_face_count(shape._brep) > 0) {
     const tol = tolerance ?? Math.max(shape.bbox().diagonal * 1e-3, 1e-6)
     if (tol > 0 && angle > 0) {
       const fast = kernelCall('faceMeshes', () =>

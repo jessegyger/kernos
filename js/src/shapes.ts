@@ -78,6 +78,8 @@ import { nurbsSurface, ruled } from './surfaces.ts'
 import { _checked, _flatten, _push, _warp } from './shaping.ts'
 import { _matchEdge, _mergeFaces } from './sheet_edit.ts'
 import { Polygon, Rectangle } from './sketches.ts'
+import { applyForgeFillets, isForgePreviewMode } from './forge/fillet.ts'
+import { applyForgeChamfers } from './forge/chamfer.ts'
 import {
   type Bend,
   type FlangeOptions,
@@ -164,6 +166,7 @@ const INTERNAL = Symbol('smlibwasm.internal')
 // `_DISPOSED`.
 let _bodyCount = 0
 const _SHARES = new WeakMap<BrepHandle, number>()
+const _STRICT_OK = new WeakMap<BrepHandle, boolean>()
 const _DISPOSED: BrepHandle = Object.assign(Object.create(BrepHandle.prototype), { _p: 0, id: 0 })
 
 const inspect = Symbol.for('nodejs.util.inspect.custom')
@@ -3638,6 +3641,7 @@ export class _Body extends Shape {
     b._h.props = this._h.props
     b._h.tags = this._h.tags
     b._h.shells = this._h.shells
+    if (_STRICT_OK.has(this._h)) _STRICT_OK.set(b._h, _STRICT_OK.get(this._h)!)
     _sameSources(this._h, b._h)
     return b
   }
@@ -5536,7 +5540,14 @@ export class Part extends _Body {
   isValid(options: { strict?: boolean } = {}): boolean {
     _opts('Part.isValid', options)
     // (the checks first: measuring stores refitted trim curves in the body)
-    if (options.strict && k.brep_face_count(this._brep) && this.check(2).length) return false
+    if (options.strict && k.brep_face_count(this._brep)) {
+      let ok = _STRICT_OK.get(this._h)
+      if (ok === undefined) {
+        ok = this.check(2).length === 0
+        _STRICT_OK.set(this._h, ok)
+      }
+      if (!ok) return false
+    }
     return this._solidProblem(null, true) === null
   }
 
@@ -6574,18 +6585,95 @@ export class Part extends _Body {
       }
       return result
     }
+    const tryForge = (): Part | null => {
+      if (cont !== null || varies || setBack || mitre) return null
+      return applyForgeFillets(
+        this,
+        {
+          copyPart: (p) => p._like(p._copyBrep()),
+          makeWireRaw: (edges) => Wire._raw(edges),
+          makeSketchFromWires: (wires, plane) => Sketch._fromWires(wires, plane),
+        },
+        sel,
+        radii,
+        fullness,
+      )
+    }
+    // Fast pre-check: if `_checkRoundSizes` already detected an edge-to-edge overlap OR a
+    // convex circular hole edge's tangent circle clearly crosses past a straight boundary of
+    // its planar face, SMLib's native rolling-ball solver will fail (often after chewing for
+    // several seconds on multi-edge selections). Try Forge first; fall back to native if null.
+    if (
+      cont === null &&
+      !varies &&
+      !setBack &&
+      !mitre &&
+      (roundCheck.overlapError !== null || _willCircularHoleOverflowPlanarFace(sel, radii))
+    ) {
+      const rolledFirst = tryForge()
+      if (rolledFirst !== null) return rolledFirst
+    }
+    const touchesInnerLoop = (): boolean => {
+      for (let i = 0; i < sel.length; i++) {
+        const e = sel[i]
+        const r = radii[i]
+        const pad = r * 1.15 + 0.5
+        const a = e.start
+        const b = e.end
+        const ab = b.sub(a)
+        const abLenSq = ab.dot(ab)
+        const isLine = e.geomType === 'line' && abLenSq > 1e-12
+        const mid = !isLine ? e.pointAt(0.5) : null
+        for (const f of e.faces()) {
+          const inners = f.innerWires()
+          if (inners.length === 0) continue
+          for (const w of inners) {
+            const wb = w.bbox()
+            const cx = (wb.min.x + wb.max.x) * 0.5
+            const cy = (wb.min.y + wb.max.y) * 0.5
+            const cz = (wb.min.z + wb.max.z) * 0.5
+            const wRad = Math.hypot(wb.max.x - wb.min.x, wb.max.y - wb.min.y, wb.max.z - wb.min.z) * 0.5
+            const limit = pad + wRad
+            if (isLine) {
+              const t = Math.max(
+                0,
+                Math.min(1, ((cx - a.x) * ab.x + (cy - a.y) * ab.y + (cz - a.z) * ab.z) / abLenSq),
+              )
+              const d = Math.hypot(cx - (a.x + ab.x * t), cy - (a.y + ab.y * t), cz - (a.z + ab.z * t))
+              if (d <= limit) return true
+            } else {
+              const dMin = Math.min(
+                Math.hypot(cx - a.x, cy - a.y, cz - a.z),
+                Math.hypot(cx - b.x, cy - b.y, cz - b.z),
+                mid ? Math.hypot(cx - mid.x, cy - mid.y, cz - mid.z) : Infinity,
+              )
+              if (dMin <= limit) return true
+            }
+          }
+        }
+      }
+      return false
+    }
     try {
-      return _withFinerRounds(attempt)
+      const native = _withFinerRounds(attempt)
+      const needStrict = !isForgePreviewMode() && (nearLimit || roundCheck.fill > 0.5 || touchesInnerLoop())
+      // `attempt()` already verified `_checkVolumeChange` and `_solidProblem(after, nearLimit)`.
+      // Only run full strict `check(2)` when near a face limit or hole rim where silent rollovers occur.
+      const nativeOk = needStrict ? native.isValid({ strict: true }) : true
+      if (!nativeOk) {
+        const rolled = tryForge()
+        if (rolled !== null) return rolled
+        if (!native.isValid()) {
+          throw new ModelingError('fillet: native result is not a valid solid')
+        }
+      }
+      return native
     } catch (e) {
       if (!(e instanceof ModelingError) || _isCrash(e)) throw _crashOf(e)
-      // Fallback for multi-face / feature-eating convex fillets on straight edges between planes
-      // (e.g. a corner fillet rolling across serrated teeth or a narrow step where SMLib's
-      // SmFilletCorner gives up): cut each corner with an exact rolling-ball spandrel prism and
-      // validate strict manifold closure and volume bounds.
-      if (cont === null && !varies && !setBack && !mitre) {
-        const rolled = this._applyPrismFillets(sel, radii, fullness)
-        if (rolled !== null) return rolled
-      }
+      // Fallback for multi-face / feature-eating / cliff-rollover rolling-ball fillets
+      // via Kernos Forge when SMLib's native edge solver gives up.
+      const rolled = tryForge()
+      if (rolled !== null) return rolled
       if (roundCheck.overlapError !== null) {
         const error = new ModelingError(roundCheck.overlapError)
         ;(error as Any).cause = e
@@ -6866,13 +6954,37 @@ export class Part extends _Body {
       }
       return bevel(everything)
     }
+    const tryForge = (): Part | null => {
+      if (mitre) return null
+      return applyForgeChamfers(
+        this,
+        {
+          copyPart: (p) => p._like(p._copyBrep()),
+          makeWireRaw: (edges) => Wire._raw(edges),
+          makeSketchFromWires: (wires, plane) => Sketch._fromWires(wires, plane),
+        },
+        sel,
+        setbacks,
+      )
+    }
     try {
-      return runBevel()
+      const native = runBevel()
+      const nativeProblem = native._shapeProblem()
+      if (nativeProblem !== null) {
+        const forged = tryForge()
+        if (forged !== null) return forged
+        throw new ModelingError(`chamfer: native result is ${nativeProblem}`)
+      }
+      return native
     } catch (e) {
-      if (e instanceof ModelingError && !_isCrash(e) && roundCheck.overlapError !== null) {
-        const error = new ModelingError(roundCheck.overlapError)
-        ;(error as Any).cause = e
-        throw error
+      if (e instanceof ModelingError && !_isCrash(e)) {
+        const forged = tryForge()
+        if (forged !== null) return forged
+        if (roundCheck.overlapError !== null) {
+          const error = new ModelingError(roundCheck.overlapError)
+          ;(error as Any).cause = e
+          throw error
+        }
       }
       throw e
     }
@@ -6926,160 +7038,6 @@ export class Part extends _Body {
     }
     const area = 0.5 * a.sub(c).cross(b.sub(c)).length
     return [tool, area * e.length]
-  }
-
-  /**
-   * Build rolling-ball spandrel cutter(s) for a convex straight edge `edges[i]` between two planar
-   * faces with circular fillet radius `radius`. Used as a fallback when SMLib's native corner solver
-   * fails (e.g. a fillet rolling across serrated teeth or multiple adjacent faces). Returns
-   * `[primaryCutter, backupCutter, maxSpandrelVolume]` or `null` if the edge is not eligible.
-   */
-  _prismFillet(edges: readonly Edge[], i: number, radius: number): [Part, Part | null, number] | null {
-    const e = edges[i]
-    const fs = [...e.faces()]
-    if (e.geomType !== 'line' || fs.length !== 2 || !fs.every((f) => f.isPlanar) || e.convexity !== 'convex') return null
-    const others = new Set(edges.filter((_, j) => j !== i).map((g) => g._identity()))
-    for (const v of e.vertices()) {
-      if (v.edges().some((g) => others.has(g._identity()))) return null
-    }
-    const c = e.start
-    const t = e.end.sub(e.start).normalized()
-    const n0 = fs[0].normalAt(c)
-    const n1 = fs[1].normalAt(c)
-    const theta = _radians(n0.angleTo(n1))
-    if (!(theta > 1e-3 && theta < Math.PI - 1e-3)) return null
-    const s = radius * Math.tan(theta / 2)
-    const w0raw = n0.cross(t).normalized()
-    const w0 = w0raw.dot(n1) > 0 ? w0raw.neg() : w0raw
-    const w1raw = n1.cross(t).normalized()
-    const w1 = w1raw.dot(n0) > 0 ? w1raw.neg() : w1raw
-    // Both rolling-ball tangent lines (at setback `s` along w0 and w1) must land on solid
-    // material of the part somewhere along the edge — otherwise the radius overshoots the
-    // entire body (e.g. R=25 on a 20 mm cube) rather than rolling over a local step or tooth.
-    const tangentTouchesSolid = (w: Vector, n: Vector): boolean => {
-      for (const frac of [0.1, 0.3, 0.5, 0.7, 0.9]) {
-        const pt = e.pointAt(frac).add(w.mul(s)).sub(n.mul(0.05))
-        try {
-          if (this.classify(pt)[0] === 'inside') return true
-        } catch {
-          // try next sample
-        }
-      }
-      return false
-    }
-    if (!tangentTouchesSolid(w0, n0) || !tangentTouchesSolid(w1, n1)) return null
-    const p0 = c.add(w0.mul(s))
-    const p1 = c.add(w1.mul(s))
-    const center = p0.sub(n0.mul(radius))
-    const midDir = n0.add(n1).normalized()
-    const arcMid = center.add(midDir.mul(radius))
-    const pad = Math.max(radius * 1.5, s * 1.5)
-    const cornerOut = c.add(midDir.mul(pad * 2))
-    const x = w0
-    const y = t.cross(x)
-
-    // Only extend past an end of the edge when open air lies beyond that end (never gouge into a step/flange).
-    const maxMargin = Math.min(0.5, Math.max(0.05, 0.15 * e.length))
-    const inwardBisector = w0.add(w1).normalized().mul(Math.min(s * 0.25, 0.2))
-    const endMargin = (pt: Vector, outDir: Vector): number => {
-      try {
-        const probeOuter = pt.add(outDir.mul(0.05))
-        const probeInner = pt.add(inwardBisector).add(outDir.mul(0.05))
-        if (this.classify(probeOuter)[0] === 'outside' && this.classify(probeInner)[0] === 'outside') {
-          return maxMargin
-        }
-      } catch {
-        // conservative: don't extend if classification fails
-      }
-      return 0
-    }
-    const marginStart = endMargin(e.start, t.neg())
-    const marginEnd = endMargin(e.end, t)
-    const totalLen = e.length + marginStart + marginEnd
-    const plane = new Plane(c.sub(t.mul(marginStart)), x, t)
-    const loc = (p: Vector): [number, number, number] => [p.sub(c).dot(x), p.sub(c).dot(y), 0]
-
-    const makeCutter = (extDeg: number): Part | null => {
-      try {
-        let a0 = p0
-        let a1 = p1
-        if (extDeg > 0) {
-          const ang = _radians(extDeg)
-          const ca = Math.cos(ang)
-          const sa = Math.sin(ang)
-          a0 = center.add(n0.mul(ca).add(w0.mul(sa)).mul(radius))
-          a1 = center.add(n1.mul(ca).add(w1.mul(sa)).mul(radius))
-        }
-        const b0 = a0.add(n0.mul(pad))
-        const b1 = a1.add(n1.mul(pad))
-        const wire = Wire._raw([
-          ThreePointArc(loc(a0), loc(arcMid), loc(a1)),
-          Line(loc(a1), loc(b1)),
-          Line(loc(b1), loc(cornerOut)),
-          Line(loc(cornerOut), loc(b0)),
-          Line(loc(b0), loc(a0)),
-        ])
-        return Sketch._fromWires([wire], Plane.XY).on(plane).extrude(totalLen) as Part
-      } catch (err) {
-        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
-        return null
-      }
-    }
-
-    const primary = makeCutter(0)
-    if (!primary) return null
-    const backup = makeCutter(2)
-    const spandrelArea = radius * radius * (Math.tan(theta / 2) - theta / 2)
-    return [primary, backup, spandrelArea * e.length]
-  }
-
-  /**
-   * Apply Boolean rolling-ball fillets to all eligible straight convex edges in `sel` (after rounding
-   * any non-eligible edges natively if present). Returns `null` if any edge cannot be cleanly cut
-   * into a strictly valid solid within its theoretical spandrel volume bound.
-   */
-  _applyPrismFillets(sel: readonly Edge[], radii: readonly number[], fullness: number): Part | null {
-    const cutters = new Map<number, [Part, Part | null, number]>()
-    for (let i = 0; i < sel.length; i++) {
-      const built = this._prismFillet(sel, i, radii[i])
-      if (built !== null) cutters.set(i, built)
-    }
-    if (cutters.size === 0) return null
-    const restIndices = sel.map((_, i) => i).filter((i) => !cutters.has(i))
-    let cur: Part
-    if (restIndices.length > 0) {
-      try {
-        cur = this.fillet(
-          restIndices.map((i) => sel[i]),
-          restIndices.map((i) => radii[i]),
-          { propagate: false, fullness },
-        )
-      } catch {
-        return null
-      }
-    } else {
-      cur = this._like(this._copyBrep())
-    }
-    for (const [primary, backup, maxVol] of cutters.values()) {
-      const before = Number(cur._props(1e-6).volume)
-      let after: Part | null = null
-      for (const tool of backup ? [primary, backup] : [primary]) {
-        try {
-          const candidate = cur.cut(tool)
-          if (candidate._solidProblem(null, true) !== null) continue
-          const took = before - Number(candidate._props(1e-6).volume)
-          if (took > 1e-7 && took <= maxVol * 1.02 + 1e-4 * before) {
-            after = candidate
-            break
-          }
-        } catch (err) {
-          if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
-        }
-      }
-      if (after === null) return null
-      cur = after
-    }
-    return cur
   }
 
   /**
@@ -9267,6 +9225,60 @@ const _NEAR_LIMIT = 0.9
  * coarser builds, so it comes second. Selections the kernel cannot round at any size (`SM_ERR_INVALID_INPUT`)
  * are not tried again. The error is the first attempt's.
  */
+/**
+ * Fast geometric pre-check: returns true when every selected edge is a circular edge and at least
+ * one convex circular hole edge on a planar face has a fillet tangent circle (`rEdge + r`) that
+ * strictly crosses past a straight boundary edge of that planar face. SMLib's native rolling-ball
+ * solver cannot roll past an outer face boundary, so trying Forge first avoids two doomed native
+ * attempts while preserving native fallback if Forge returns null.
+ */
+function _willCircularHoleOverflowPlanarFace(sel: readonly Edge[], radii: readonly number[]): boolean {
+  if (sel.length === 0) return false
+  let overflows = false
+  for (let i = 0; i < sel.length; i++) {
+    const e = sel[i]
+    if (e.geomType !== 'circle') return false
+    const r = radii[i]
+    if (!(r > 0.1)) continue
+    const fs = [...e.faces()]
+    if (fs.length !== 2) continue
+    const fPlane = fs.find((f) => f.geomType === 'plane')
+    const fCyl = fs.find((f) => f.geomType === 'cylinder')
+    if (!fPlane || !fCyl || e.convexity !== 'convex') continue
+    const center = e.arcCenter
+    const rEdge = e.radius
+    if (!(rEdge > 1e-4)) continue
+    const c = e.pointAt(0)
+    const nPlane = fPlane.normalAt(c).normalized()
+    const nCyl = fCyl.normalAt(c).normalized()
+    const q = c.sub(center)
+    const radial = q.sub(nPlane.mul(q.dot(nPlane))).normalized()
+    if (nCyl.dot(radial) > -0.99) continue // not a hole
+    const reachSq = (rEdge + r - 0.1) ** 2
+    if (reachSq <= 0) continue
+    const eId = e._identity()
+    for (const g of fPlane.edges()) {
+      if (g._identity() === eId || g.geomType !== 'line') continue
+      const a = g.start
+      const b = g.end
+      const abx = b.x - a.x
+      const aby = b.y - a.y
+      const abz = b.z - a.z
+      const abLenSq = abx * abx + aby * aby + abz * abz
+      if (abLenSq < 1e-12) continue
+      const t = Math.max(0, Math.min(1, ((center.x - a.x) * abx + (center.y - a.y) * aby + (center.z - a.z) * abz) / abLenSq))
+      const dx = center.x - (a.x + abx * t)
+      const dy = center.y - (a.y + aby * t)
+      const dz = center.z - (a.z + abz * t)
+      if (dx * dx + dy * dy + dz * dz < reachSq) {
+        overflows = true
+        break
+      }
+    }
+  }
+  return overflows
+}
+
 function _withFinerRounds(attempt: (factor: number) => Part): Part {
   try {
     return attempt(4.0)
@@ -9274,6 +9286,9 @@ function _withFinerRounds(attempt: (factor: number) => Part): Part {
     if (!(first instanceof ModelingError) || _isCrash(first)) throw _crashOf(first) // (a KernelError is a ModelingError)
     if (first instanceof KernelError && first.status === 'SM_ERR_INVALID_INPUT') throw first
     if ((first as Any).timedOut === true) throw first // (stopped after GUARD_SECONDS: the finer one would take as long)
+    // During live drag preview, don't burn a second multi-second native SMLib retry at factor=1.0
+    // before handing off to Kernos Forge. Full finer-tolerance retry still runs on final commit.
+    if (isForgePreviewMode()) throw first
     try {
       return attempt(1.0)
     } catch (e) {

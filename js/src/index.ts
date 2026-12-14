@@ -11,7 +11,8 @@
 // (first: in a browser it starts defeature's probe worker while the kernel loads, see there)
 import './_guard.ts'
 
-export const version = '0.6.7'
+export const version = '0.6.39'
+export { setForgePreviewMode, resetForgeUsed, consumeForgeUsed } from './forge/fillet.ts'
 
 // geometry
 export {
