@@ -80,6 +80,7 @@ import { _matchEdge, _mergeFaces } from './sheet_edit.ts'
 import { Polygon, Rectangle } from './sketches.ts'
 import { applyForgeFillets, isForgePreviewMode } from './forge/fillet.ts'
 import { applyForgeChamfers } from './forge/chamfer.ts'
+import { applyForgeSharpOffset } from './forge/offset.ts'
 import {
   type Bend,
   type FlangeOptions,
@@ -7604,14 +7605,64 @@ export class Part extends _Body {
     }
     // the sharp mode moves edges and corners farther than d (a cone's base edge by d / sin(a / 2))
     const wider = d > 0 ? (): number => d * _SHARP_OFFSET_SLACK * Math.min(this._sharpOffsetReach(), _SHARP_OFFSET_REACH) : null
-    return this._checked(
-      'offset',
-      [
-        [true, attempt],
-        [true, attempt],
-      ],
-      { grow: Math.max(d, 0), wider, smaller: d < 0, hint },
-    )
+    try {
+      return this._checked(
+        'offset',
+        [
+          [true, attempt],
+          [true, attempt],
+        ],
+        { grow: Math.max(d, 0), wider, smaller: d < 0, hint },
+      )
+    } catch (e) {
+      if (d > 0 && !_isCrash(e)) {
+        const forged = applyForgeSharpOffset(this, d, {
+          nativeSharpOffset: (part, dist) => part._nativeSharpOffset(dist),
+        })
+        if (forged !== null) return forged
+      }
+      throw e
+    }
+  }
+
+  /** Native SMLib sharp offset only (no Forge re-entry), used by Forge's healed sharp-offset engine. */
+  _nativeSharpOffset(distance: number): Part | null {
+    const d = Number(distance)
+    if (d === 0) return this._like(this._copyBrep())
+    const hint = 'try a smaller distance'
+    const work = (): number => kernelCall('offset', () => k.offset_brep(this._brep, d, { extended_offset: true }), hint)
+    const attempt = (): Part =>
+      _made(
+        this._like(
+          _isolated(
+            'offset',
+            work,
+            () => ({
+              op: 'offset_brep',
+              bodies: [_smb(this)],
+              tags: [_carried(this._brep)],
+              distance: d,
+              options: { extended_offset: true },
+            }),
+            hint,
+          ),
+        ),
+        { corners: 'sharp' },
+      )
+    const wider = d > 0 ? (): number => d * _SHARP_OFFSET_SLACK * Math.min(this._sharpOffsetReach(), _SHARP_OFFSET_REACH) : null
+    try {
+      return this._checked(
+        'offset',
+        [
+          [true, attempt],
+          [true, attempt],
+        ],
+        { grow: Math.max(d, 0), wider, smaller: d < 0, hint },
+      )
+    } catch (e) {
+      if (_isCrash(e)) throw e
+      return null
+    }
   }
 
   /** How far a sharp offset by 1 (the kernel's extended mode) moves the points of the part, to first
