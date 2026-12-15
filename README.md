@@ -1,3 +1,24 @@
+# Kernos
+
+> **Kernos** is the WebAssembly B-Rep solid modeling kernel & **Kernos Forge** extension powering **[Kerno CAD](https://github.com/jessegyger/kerno)** ([mycad.space](https://mycad.space)).
+>
+> It is a fork of [awv-informatik/smlibpy](https://github.com/awv-informatik/smlibpy) (`@classcad/smlibwasm`, MIT), which compiles NVIDIA's open-source [usd-brep](https://github.com/NVIDIA-Omniverse/usd-brep) / **SMLib** NURBS kernel (Apache-2.0) to WebAssembly.
+
+## What Kernos Adds (`js/src/forge/`)
+
+On top of upstream `smlibpy` / `smlibwasm`, **Kernos** adds **Kernos Forge** — an analytic B-Rep modeling layer (`js/src/forge/fillet.ts`, `js/src/forge/chamfer.ts`, and `js/src/shapes.ts`) designed for interactive parametric CAD:
+
+- **Rolling-ball fillets & chamfers that keep going** — analytically trims and rebuilds adjacent faces when blends roll past short steps, narrow ribs, holes, or opposite corners instead of failing at the first face boundary.
+- **Curved-edge, conical-arc, and straight-bspline Forge blends** — handles planar/cylindrical/conical and concave/convex blends with topology-ordered fallbacks.
+- **Sharp solid offset engine** — offsets domed, curved, and collapsing-blend solids cleanly for Kerno's **Combine → Cut with Clearance** (3D-printing tolerances).
+- **Fast zero-boolean planar face offset** — accelerates interactive Push/Pull (`Q`) and Move Wall edits.
+
+See [`js/package.json`](./js/package.json) for the current `@classcad/smlibwasm` version (`0.6.57`) and [`js/test/forge_arcs.test.ts`](./js/test/forge_arcs.test.ts) for Forge tests.
+
+---
+
+## Upstream: smlibpy
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/frontispiece.dark.svg"><img width="100%" src="docs/readme/frontispiece.light.svg" alt="Frontispiece and title page. Left: an engineering drawing of the pipe flange of examples/flange.py — a 120 mm plate with a 70 mm neck, bored 50 mm through, eight 10 mm bolt holes on a 95 mm circle — in section A–A, the view from the left and the plan in first-angle projection, dimensioned, with a title block that gives the volume smlibpy measures. Right: smlib·py, or, the Art of Modelling in Python — wherein the SMLib kernel is given to Python: to build exact parts from short scripts, to draw what it has built, and to prove the work in numbers. In four parts: the library, the renderer, the MCP server, the skill. MMXXVI."></picture>
 
 # smlibpy
