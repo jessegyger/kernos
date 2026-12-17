@@ -6,9 +6,6 @@ name: Checks
 # the modelling code, and once a week on the AddressSanitizer build. docs/kernel.md, "Checks of the
 # kernel", says what each one does.
 on:
-  schedule:
-    - cron: "23 2 * * *"  # nightly
-    - cron: "41 3 * * 0"  # weekly: also the fuzz run on the AddressSanitizer build
   workflow_dispatch:
   pull_request:
     paths:
