@@ -20,6 +20,8 @@ interface ForgeFilletOp {
   mode: 'cut' | 'fuse' | 'intersect'
   tools: Array<() => Part | null>
   maxVol: number
+  /** Optional minimum expected volume delta so degenerate sliver scratches are rejected. */
+  minVol?: number
   /** Optional raw untrimmed tools + ledge faces for fuse-then-clip fallback when a pre-trimmed tool hits a coplanar face. */
   rawFuseClip?: { tools: Array<() => Part | null>; faces: readonly Face[] }
 }
@@ -201,11 +203,12 @@ function extrudeSection(
   backStart: Vector,
   continuity: ForgeContinuity = null,
   fullness = 1.0,
+  bezierCorner: Vector = c,
 ): Part | null {
   const loc = (p: Vector): [number, number, number] => [p.sub(c).dot(x), p.sub(c).dot(y), 0]
   try {
     const wire = ops.makeWireRaw([
-      buildFilletProfileCurve(loc(arcStart), loc(arcMid), loc(arcEnd), [0, 0, 0], continuity, fullness),
+      buildFilletProfileCurve(loc(arcStart), loc(arcMid), loc(arcEnd), loc(bezierCorner), continuity, fullness),
       Line(loc(arcEnd), loc(backEnd)),
       Line(loc(backEnd), loc(cornerPt)),
       Line(loc(cornerPt), loc(backStart)),
@@ -610,8 +613,8 @@ export interface ArcSweepInfo {
  * Compute revolve start radial, axis direction, and sweep angle for either a full circle
  * or an open circular arc lying on a plane perpendicular to `ax`.
  */
-export function arcSweepInfo(e: Edge, center: Vector, ax: Vector): ArcSweepInfo | null {
-  const rEdge = e.radius
+export function arcSweepInfo(e: Edge, center: Vector, ax: Vector, rEdgeOverride?: number): ArcSweepInfo | null {
+  const rEdge = rEdgeOverride ?? e.radius
   if (!(rEdge > 1e-4)) return null
   const isFullCircle = e.start.sub(e.end).length <= 1e-3
   const c0 = isFullCircle ? e.pointAt(0) : e.start
@@ -672,7 +675,7 @@ export function trimConcaveByLedgeWalls(
     for (const sf of se.faces()) incidentIds.add(sf._f)
   }
   const clipPlanes: Array<{ origin: Vector; normal: Vector }> = []
-  const clipCylinders: Array<{ origin: Vector; axis: Vector; radius: number }> = []
+  const clipCylinders: Array<{ origin: Vector; axis: Vector; radius: number; keepInside: boolean }> = []
   const seenWallIds = new Set<number>()
 
   const otherPlanarNormals = incidentFaces
@@ -720,9 +723,23 @@ export function trimConcaveByLedgeWalls(
             const rel = pt.sub(cylOrigin)
             const rad = rel.sub(cylAxis.mul(rel.dot(cylAxis)))
             if (rad.length < 1e-6) continue
-            if (nb.normalAt(pt).dot(rad) >= 0) continue
+            const dotRad = nb.normalAt(pt).dot(rad)
+            if (Math.abs(dotRad) < 1e-6) continue
+            const keepInside = dotRad > 0
+            if (keepInside) {
+              // Convex outer cylinder wall bounding the planar ledge (e.g. a boss/lip sitting on a
+              // cylindrical post): only clip if all selected edges lie on/inside this cylinder.
+              const distToAxis = (p: Vector): number => {
+                const d = p.sub(cylOrigin)
+                return d.sub(cylAxis.mul(d.dot(cylAxis))).length
+              }
+              const allInside = sel.every(
+                (se) => distToAxis(se.start) <= cylR + 0.05 && distToAxis(se.end) <= cylR + 0.05,
+              )
+              if (!allInside) continue
+            }
             seenWallIds.add(nb._f)
-            clipCylinders.push({ origin: cylOrigin, axis: cylAxis, radius: cylR })
+            clipCylinders.push({ origin: cylOrigin, axis: cylAxis, radius: cylR, keepInside })
           } catch {
             // ignore non-analytic / unreadable cylinder face
           }
@@ -779,7 +796,12 @@ export function trimConcaveByLedgeWalls(
       const proj = mid.sub(cc.origin).dot(cc.axis)
       const baseOrigin = cc.origin.add(cc.axis.mul(proj - sz * 0.5))
       const ref = Math.abs(cc.axis.x) < 0.9 ? new Vector(1, 0, 0) : new Vector(0, 1, 0)
-      const u = cc.axis.cross(ref).normalized()
+      const u0 = cc.axis.cross(ref).normalized()
+      const v0 = cc.axis.cross(u0).normalized()
+      // Rotate the cylinder clipper seam slightly off the canonical X/Y axis so it never
+      // collides with the host cylinder's seam during intersect/cut.
+      const ang = 0.37
+      const u = u0.mul(Math.cos(ang)).add(v0.mul(Math.sin(ang))).normalized()
       const plane = new Plane(baseOrigin, u, cc.axis)
       const r = cc.radius
       const wire = ops.makeWireRaw([
@@ -787,7 +809,7 @@ export function trimConcaveByLedgeWalls(
         ThreePointArc([-r, 0, 0], [0, -r, 0], [r, 0, 0]),
       ])
       const clipper = ops.makeSketchFromWires([wire], Plane.XY).on(plane).extrude(sz) as Part
-      cur = cur.cut(clipper)
+      cur = cc.keepInside ? cur.intersect(clipper) : cur.cut(clipper)
     } catch (err) {
       if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
       return null
@@ -971,19 +993,25 @@ function buildConvexPlanarFillet(
     () => makeTool(compactPad, 0, 0),
     () => makeTool(compactPad, 1e-4, 0),
     () => makeTool(compactPad, -1e-4, 0),
+    () => makeTool(compactPad, 1e-3, 0)?.toNurbs() ?? null,
+    () => makeTool(compactPad, -1e-3, 0)?.toNurbs() ?? null,
     () => makeTool(compactPad, 0, 2),
   ]
   if (widePad > compactPad + 0.1) {
     tools.push(
       () => makeTool(widePad, 0, 0),
       () => makeTool(widePad, 1e-4, 0),
+      () => makeTool(widePad, 1e-3, 0)?.toNurbs() ?? null,
       () => makeTool(widePad, 0, 2),
     )
   }
 
   const spandrelArea = radius * radius * (Math.tan(theta / 2) - theta / 2)
   const volSpan = Math.max(e.length, Math.min(totalLen, maxT - minT))
-  return { mode: 'cut', tools, maxVol: spandrelArea * volSpan }
+  // Reject degenerate sub-1% surface scratches (e.g. from `extDeg = 2` grazing a pocket face)
+  // while still allowing partial-length fillets on edges trimmed by earlier adjacent fillets.
+  const minVol = Math.max(1e-7, spandrelArea * Math.min(e.length, radius) * 0.01)
+  return { mode: 'cut', tools, maxVol: spandrelArea * volSpan, minVol }
 }
 
 function localConcaveSpanAlong(
@@ -1039,6 +1067,9 @@ function buildConcavePlanarFillet(
   fs: readonly Face[],
   radius: number,
   edges: readonly Edge[],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+  edgeIdx = 0,
 ): ForgeFilletOp | null {
   const c = e.start
   const t = e.end.sub(e.start).normalized()
@@ -1068,8 +1099,9 @@ function buildConcavePlanarFillet(
   let p0: Vector
   let p1: Vector
   let arcMid: Vector | null = null
+  const isPhase1 = s < L0 - 1e-4 && s < L1 - 1e-4
 
-  if (s < L0 - 1e-4 && s < L1 - 1e-4) {
+  if (isPhase1) {
     // Phase 1: standard tangent concave fillet strictly inside both adjacent faces.
     p0 = c.add(w0.mul(s))
     p1 = c.add(w1.mul(s))
@@ -1135,7 +1167,8 @@ function buildConcavePlanarFillet(
     }
   }
 
-  const eps = Math.min(0.05, Math.min(L0, L1) * 0.05, radius * 0.05)
+  const baseEps = Math.min(0.05, Math.min(L0, L1) * 0.05, radius * 0.05)
+  const eps = edges.length > 1 ? baseEps * (1 + (edgeIdx % 5) * 0.13) : baseEps
   const b0 = p0!.sub(n0.mul(eps)).sub(w0.mul(eps))
   const b1 = p1!.sub(n1.mul(eps)).sub(w1.mul(eps))
   const cIn = c.sub(n0.mul(eps)).sub(n1.mul(eps))
@@ -1144,12 +1177,17 @@ function buildConcavePlanarFillet(
   // edge meets `e` on a shared planar base face: extend `e` past the corner vertex by the
   // partner's base-face setback and cut along the exact diagonal miter plane so both fillets
   // meet cleanly at the same height without protruding above a shorter ledge.
+  // At concave inside-pocket corners where `e` terminates against a solid perpendicular wall
+  // (outward normal pointing back along the edge), embed the end by `eps` into that solid wall
+  // so end caps never sit coplanar with the pocket wall during Boolean fuse.
   const miterCuts: ConcaveMiterCut[] = []
   let extStart = 0
   let extEnd = 0
   const eId = e._identity()
+  const fsIds = new Set(fs.map((f) => f._f))
   for (const isStart of [true, false]) {
     const vPt = isStart ? e.start : e.end
+    let hasConvexMiter = false
     for (const g of edges) {
       if (g._identity() === eId) continue
       if (g.geomType !== 'line' || g.convexity !== 'concave') continue
@@ -1178,8 +1216,34 @@ function buildConcavePlanarFillet(
         extBack,
         isStart,
       })
+      hasConvexMiter = true
       if (isStart) extStart = Math.max(extStart, extBack)
       else extEnd = Math.max(extEnd, extBack)
+    }
+    if (!hasConvexMiter) {
+      const outDir = isStart ? t.neg() : t
+      const vObj = e.vertices().find((v) => v.point.distanceTo(vPt) < 1e-3)
+      if (vObj) {
+        let hitsSolidWall = false
+        for (const ve of vObj.edges()) {
+          for (const vf of ve.faces()) {
+            if (fsIds.has(vf._f) || !vf.isPlanar) continue
+            try {
+              if (vf.normalAt(vPt).normalized().dot(outDir) < -0.5) {
+                hitsSolidWall = true
+                break
+              }
+            } catch {
+              // ignore unreadable face normal
+            }
+          }
+          if (hitsSolidWall) break
+        }
+        if (hitsSolidWall) {
+          if (isStart) extStart = Math.max(extStart, eps)
+          else extEnd = Math.max(extEnd, eps)
+        }
+      }
     }
   }
 
@@ -1188,9 +1252,53 @@ function buildConcavePlanarFillet(
   const totalLen = e.length + extStart + extEnd
   const plane = new Plane(c.sub(t.mul(extStart)), x, t)
   const triArea = 0.5 * p0!.sub(c).cross(p1!.sub(c)).length
-  const buildRawTool = (bo0: Vector, bo1: Vector): Part | null => {
+  const isCustomProfile =
+    isPhase1 &&
+    ((continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3)
+  const buildRawTool = (bo0: Vector, bo1: Vector, sink = 0): Part | null => {
     if (arcMid !== null) {
-      return extrudeSection(ops, plane, c, x, y, totalLen, p0!, arcMid, p1!, bo1, cIn, bo0)
+      if (sink > 0) {
+        const shift = n0.mul(-sink).sub(n1.mul(sink))
+        const p0S = p0!.add(shift)
+        const p1S = p1!.add(shift)
+        const midS = arcMid.add(shift)
+        const cS = c.add(shift)
+        const bo0S = bo0.add(shift)
+        const bo1S = bo1.add(shift)
+        return extrudeSection(
+          ops,
+          plane,
+          c,
+          x,
+          y,
+          totalLen,
+          p0S,
+          midS,
+          p1S,
+          bo1S,
+          cIn,
+          bo0S,
+          isPhase1 ? continuity : null,
+          isPhase1 ? fullness : 1.0,
+          cS,
+        )
+      }
+      return extrudeSection(
+        ops,
+        plane,
+        c,
+        x,
+        y,
+        totalLen,
+        p0!,
+        arcMid,
+        p1!,
+        bo1,
+        cIn,
+        bo0,
+        isPhase1 ? continuity : null,
+        isPhase1 ? fullness : 1.0,
+      )
     }
     const loc = (p: Vector): [number, number, number] => [p.sub(c).dot(x), p.sub(c).dot(y), 0]
     try {
@@ -1218,6 +1326,25 @@ function buildConcavePlanarFillet(
     return trimConcaveByLedgeWalls(ops, mitered, fs, edges)
   }
   const tools: Array<() => Part | null> = [makeTool, makePerpTool]
+  if (isCustomProfile && arcMid !== null) {
+    // G2/G3/Custom Bezier curves approach p0/p1 with zero curvature (flat tangent leg), which
+    // creates a near-coplanar grazing ribbon against the planar walls during SMLib Boolean fuse.
+    // Sinking the Bezier profile by 2 microns into both walls forces a crisp transverse SSI curve
+    // with zero sliver/gap warnings while keeping the visible blend geometry identical.
+    // Slightly perturbing sink per edge in multi-edge concave selections avoids symmetric
+    // diagonal Bezier self-tangency where two identical inside-pocket fillets cross at 90°.
+    const baseSink = Math.min(2e-3, baseEps * 0.25)
+    const sink = edges.length > 1 ? baseSink * (1 + (edgeIdx % 5) * 0.23) : baseSink
+    const makeSinkPerpTool = (): Part | null => {
+      const mitered = trimToolByMiterCuts(ops, buildRawTool(b0Perp, b1Perp, sink), miterCuts)
+      return trimConcaveByLedgeWalls(ops, mitered, fs, edges)
+    }
+    const makeSinkDiagTool = (): Part | null => {
+      const mitered = trimToolByMiterCuts(ops, buildRawTool(b0, b1, sink), miterCuts)
+      return trimConcaveByLedgeWalls(ops, mitered, fs, edges)
+    }
+    tools.unshift(makeSinkPerpTool, makeSinkDiagTool)
+  }
   const hasTangentArcPartner =
     edges.length > 1 &&
     e.vertices().some((v) =>
@@ -1234,7 +1361,7 @@ function buildConcavePlanarFillet(
       const fMid = fCenter.add(n0.add(n1).neg().normalized().mul(radius))
       const fb0 = fp0.sub(n0.mul(eps))
       const fb1 = fp1.sub(n1.mul(eps))
-      const raw = extrudeSection(ops, plane, c, x, y, e.length, fp0, fMid, fp1, fb1, cIn, fb0)
+      const raw = extrudeSection(ops, plane, c, x, y, e.length, fp0, fMid, fp1, fb1, cIn, fb0, continuity, fullness)
       return trimConcaveByLedgeWalls(ops, raw, fs, edges)
     })
   }
@@ -2031,44 +2158,79 @@ function buildCylinderTabEnvelopeFillet(
   }
 }
 
-function buildCircularEdgeFillet(
-  ops: ForgeOps,
-  e: Edge,
-  radius: number,
-  sel: readonly Edge[],
-  continuity: ForgeContinuity = null,
-  fullness = 1.0,
-): ForgeFilletOp | null {
-  if (e.geomType !== 'circle') return null
+interface CylinderPlaneArcSpec {
+  fs: Face[]
+  fCyl: Face
+  fPlane: Face | null
+  fRev: Face | null
+  kind: 'convex' | 'concave'
+  center: Vector
+  rEdge: number
+  ax: Vector
+  isHole: boolean
+  sweep: ArcSweepInfo
+}
+
+function extractCircularArcSpec(e: Edge): CylinderPlaneArcSpec | null {
   const fs = [...e.faces()]
   if (fs.length !== 2) return null
   const kind = e.convexity
   if (kind !== 'convex' && kind !== 'concave') return null
 
-  const fPlane = fs.find((f) => f.geomType === 'plane')
   const fCyl = fs.find((f) => f.geomType === 'cylinder')
-  if (!fPlane || !fCyl) return null
+  if (!fCyl) return null
+  const fOther = fs[0]._f === fCyl._f ? fs[1] : fs[0]
+  const fPlane = fOther.geomType === 'plane' ? fOther : null
+  const fRev = fOther.geomType === 'revolution' || fOther.geomType === 'torus' ? fOther : null
+  if (!fPlane && !fRev) return null
 
-  const center = e.arcCenter
-  const rEdge = e.radius
-  if (!(rEdge > 1e-4) || !(radius > 1e-6)) return null
+  let center: Vector
+  let rEdge: number
+  let eAxis: Vector
 
-  const eAxis = e.normal.normalized()
-  const near = 1e-6 * Math.max(rEdge, 1)
-  for (const f of fs) {
-    const placement = f._surfaceInfo().placement
-    if (!(Math.abs(new Vector(placement.z_dir).normalized().dot(eAxis)) > 1 - 1e-6)) return null
-    if (f.geomType === 'cylinder') {
-      const off = new Vector(placement.origin).sub(center)
-      if (off.sub(eAxis.mul(off.dot(eAxis))).length > near) return null
+  if (e.geomType === 'circle') {
+    center = e.arcCenter
+    rEdge = e.radius
+    if (!(rEdge > 1e-4)) return null
+    eAxis = e.normal.normalized()
+    const near = 1e-6 * Math.max(rEdge, 1)
+    for (const f of fs) {
+      const placement = f._surfaceInfo().placement
+      if (!(Math.abs(new Vector(placement.z_dir).normalized().dot(eAxis)) > 1 - 1e-6)) return null
+      if (f.geomType !== 'plane') {
+        const off = new Vector(placement.origin).sub(center)
+        if (off.sub(eAxis.mul(off.dot(eAxis))).length > near) return null
+      }
+    }
+  } else {
+    // SMLib's Boolean intersector frequently emits exact cylinder+plane intersection arcs as
+    // NURBS `bspline` edges. Recover the exact analytic circle from the cylinder & plane faces.
+    if (!fPlane) return null
+    const cylPlacement = fCyl._surfaceInfo().placement
+    const plPlacement = fPlane._surfaceInfo().placement
+    const cylOrigin = new Vector(cylPlacement.origin)
+    const cylAxis = new Vector(cylPlacement.z_dir).normalized()
+    const plOrigin = new Vector(plPlacement.origin)
+    const plNorm = new Vector(plPlacement.z_dir).normalized()
+    rEdge = fCyl.radius
+    if (!(rEdge > 1e-4) || Math.abs(cylAxis.dot(plNorm)) < 1 - 1e-4) return null
+    center = cylOrigin.add(cylAxis.mul(plOrigin.sub(cylOrigin).dot(cylAxis)))
+    eAxis = cylAxis
+    const rTol = Math.max(0.05, rEdge * 2e-3)
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const q = e.pointAt(t).sub(center)
+      const axErr = Math.abs(q.dot(eAxis))
+      const radErr = Math.abs(q.sub(eAxis.mul(q.dot(eAxis))).length - rEdge)
+      if (axErr > 0.05 || radErr > rTol) return null
     }
   }
 
   const c = e.pointAt(0)
-  const nPlane = fPlane.normalAt(c).normalized()
+  const nOther = fOther.normalAt(c).normalized()
   const nCyl = fCyl.normalAt(c).normalized()
-  const ax = nPlane
-  const sweep = arcSweepInfo(e, center, ax)
+  if (Math.abs(nOther.dot(eAxis)) < 0.99) return null
+  const ax = nOther
+  const sweep = arcSweepInfo(e, center, ax, rEdge)
   if (!sweep) return null
 
   const q = c.sub(center)
@@ -2076,7 +2238,92 @@ function buildCircularEdgeFillet(
   const sRad = nCyl.dot(radial0)
   if (Math.abs(sRad) < 0.99) return null
   const isHole = sRad < 0
+
+  return { fs, fCyl, fPlane, fRev, kind, center, rEdge, ax, isHole, sweep }
+}
+
+function buildCircularEdgeFilletFromSpec(
+  ops: ForgeOps,
+  spec: CylinderPlaneArcSpec,
+  radius: number,
+  sel: readonly Edge[],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): ForgeFilletOp | null {
+  if (!(radius > 1e-6)) return null
+  const { fs, fPlane, fRev, kind, center, rEdge, ax, isHole, sweep } = spec
   const radialPerp = ax.cross(sweep.radialStart).normalized()
+  const isCustomProfile = (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
+
+  // Coaxial concave boss rising off the tangent crest of an earlier revolved/torus fillet:
+  // solve exact rolling-ball tangency between cylinder r = rEdge and torus crest (rEdge, -rTor).
+  if (fRev) {
+    if (kind !== 'concave' || isHole || !sweep.isFullCircle) return null
+    const c = center.add(sweep.radialStart.mul(rEdge))
+    const revOrigin = new Vector(fRev._surfaceInfo().placement.origin)
+    const rTor = Math.abs(c.sub(revOrigin).dot(ax))
+    if (!(rTor > 0.1)) return null
+    const revBb = fRev.bbox()
+    const cProj = c.dot(ax)
+    const bbMin = Math.min(revBb.min.dot(ax), revBb.max.dot(ax))
+    const bbMax = Math.max(revBb.min.dot(ax), revBb.max.dot(ax))
+    // Verify the revolved fillet extends strictly on the -ax (solid) side of the crest by ~rTor.
+    if (Math.abs(cProj - bbMin - rTor) > Math.max(0.25, rTor * 0.08) && Math.abs(bbMax - cProj - rTor) > Math.max(0.25, rTor * 0.08)) {
+      return null
+    }
+    const zc = Math.sqrt(rTor * rTor + 2 * rTor * radius) - rTor
+    const frac = rTor / (rTor + radius)
+    const tR = rEdge + frac * radius
+    const tZ = -rTor + frac * (zc + rTor)
+    if (!(zc > 1e-4) || !(tR > rEdge + 1e-4) || !(tZ < 0 && tZ > -rTor + 1e-3)) return null
+    const d1x = -1
+    const d1z = 0
+    const d2x = -radius / (rTor + radius)
+    const d2z = -(zc + rTor) / (rTor + radius)
+    const ml = Math.hypot(d1x + d2x, d1z + d2z)
+    if (!(ml > 1e-6)) return null
+    const midR = rEdge + radius + ((d1x + d2x) / ml) * radius
+    const midZ = zc + ((d1z + d2z) / ml) * radius
+    const emb = Math.min(rTor * 0.25, radius * 0.25, 0.5)
+    const rIn = Math.max(1e-3, rEdge - emb)
+    const zBot = Math.max(-rTor + 1e-3, tZ - emb)
+    // Exact intersection of the cylinder line r = rEdge and the tangent line to the flange torus
+    // at (tR, tZ), so G2/G3/Custom Bezier profiles meet both surfaces tangentially.
+    const zCorner = tZ + ((tR - rEdge) * (tR - rEdge)) / Math.max(1e-4, tZ + rTor)
+    const sinkRev = Math.min(2e-3, emb * 0.25)
+    const seamAnglesRev = [0.4, 0, 1.1]
+    const revTools: Array<() => Part | null> = []
+    for (const sink of [sinkRev, 0]) {
+      for (const ang of seamAnglesRev) {
+        const radial =
+          ang === 0
+            ? sweep.radialStart
+            : sweep.radialStart.mul(Math.cos(ang)).add(radialPerp.mul(Math.sin(ang))).normalized()
+        const plane = new Plane(center, radial, radial.cross(ax))
+        revTools.push(() => {
+          try {
+            const arcStart: [number, number, number] = [rEdge - sink, zc - sink, 0]
+            const arcMid: [number, number, number] = [midR - sink, midZ - sink, 0]
+            const arcEnd: [number, number, number] = [tR - sink, tZ - sink, 0]
+            const cornerPt: [number, number, number] = [rEdge - sink, zCorner - sink, 0]
+            const p1: [number, number, number] = [rIn, zBot, 0]
+            const p2: [number, number, number] = [rIn, zc - sink, 0]
+            const profileEdge = buildFilletProfileCurve(arcStart, arcMid, arcEnd, cornerPt, continuity, fullness)
+            const wire = ops.makeWireRaw([profileEdge, Line(arcEnd, p1), Line(p1, p2), Line(p2, arcStart)])
+            return ops
+              .makeSketchFromWires([wire], Plane.XY)
+              .on(plane)
+              .revolve(new Axis(center, sweep.revAxisDir), 360) as Part
+          } catch (err) {
+            if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+            return null
+          }
+        })
+      }
+    }
+    const maxVolRev = 2 * Math.PI * (rEdge + radius * 0.5) * radius * radius
+    return { mode: 'fuse', tools: revTools, maxVol: maxVolRev }
+  }
 
   // For a convex boss or concave hole, the rolling ball center moves toward the axis;
   // allow equal-radius spherical corners AND over-center radii (radius > rEdge) on convex bosses
@@ -2085,122 +2332,300 @@ function buildCircularEdgeFillet(
   const movesInward = (kind === 'convex' && !isHole) || (kind === 'concave' && isHole)
   if (movesInward && !isOverCenterBoss && radius >= rEdge - 1e-3) return null
 
+  // For open concave arcs on a planar ledge, check if either open endpoint terminates on a
+  // convex outer planar wall of `fPlane` (e.g. a cylinder exiting the side of an overhanging
+  // block). Extending the revolve past that wall and trimming with `trimConcaveByLedgeWalls`
+  // makes the fillet end flush against the oblique wall instead of sticking out or leaving a gap.
+  let extStartRad = 0
+  let extEndRad = 0
+  if (!sweep.isFullCircle && kind === 'concave' && fPlane) {
+    const fPlaneNorm = fPlane.normalAt().normalized()
+    const selIds = new Set(sel.map((se) => se._identity()))
+    const incidentIds = new Set(fs.map((f) => f._f))
+    const outerWalls: Array<{ origin: Vector; normal: Vector }> = []
+    const seenWalls = new Set<number>()
+    for (const g of fPlane.edges()) {
+      if (selIds.has(g._identity()) || g.convexity !== 'convex') continue
+      for (const nb of g.faces()) {
+        if (nb._f === fPlane._f || incidentIds.has(nb._f) || seenWalls.has(nb._f) || !nb.isPlanar || !(nb.area > 1e-4)) continue
+        const nbNorm = nb.normalAt().normalized()
+        if (Math.abs(nbNorm.dot(fPlaneNorm)) > 0.25) continue
+        const nbOrigin = nb.center()
+        const cutsSel = sel.some(
+          (se) => se.start.sub(nbOrigin).dot(nbNorm) > 1e-2 || se.end.sub(nbOrigin).dot(nbNorm) > 1e-2,
+        )
+        if (cutsSel) continue
+        seenWalls.add(nb._f)
+        outerWalls.push({ origin: nbOrigin, normal: nbNorm })
+      }
+    }
+    if (outerWalls.length > 0) {
+      const rStartPt = center.add(sweep.radialStart.mul(rEdge))
+      const rEndVec = sweep.radialStart.mul(Math.cos(sweep.sweepRad)).add(radialPerp.mul(Math.sin(sweep.sweepRad)))
+      const rEndPt = center.add(rEndVec.mul(rEdge))
+      const extAngle = Math.min(0.65, Math.asin(Math.min(0.92, (radius + 0.5) / rEdge)) + 0.12)
+      const maxExtra = Math.max(0, (356 * Math.PI) / 180 - sweep.sweepRad)
+      if (outerWalls.some((w) => Math.abs(rStartPt.sub(w.origin).dot(w.normal)) < 0.15)) {
+        extStartRad = Math.min(extAngle, maxExtra * 0.5)
+      }
+      if (outerWalls.some((w) => Math.abs(rEndPt.sub(w.origin).dot(w.normal)) < 0.15)) {
+        extEndRad = Math.min(extAngle, Math.max(0, maxExtra - extStartRad))
+      }
+    }
+  }
+
   const k = Math.SQRT1_2
   const compactPad = Math.min(Math.max(radius * 0.25, 0.25), 2.0)
   const widePad = Math.max(radius * 0.6, 1.0)
   const pads = widePad > compactPad + 0.05 ? [compactPad, widePad] : [widePad]
   // For full circles include a rotated seam angle (0.4 rad) so the revolve seam avoids
-  // cube face normals / diagonals. Open arcs always start exactly at `sweep.radialStart`.
+  // cube face normals / diagonals. Open arcs always start at `sweep.radialStart` (or extended).
   const seamAngles = sweep.isFullCircle ? [0.4, 0] : [0]
+  const sweepVariants: Array<{ startOffsetRad: number; sweepDeg: number }> =
+    extStartRad > 0 || extEndRad > 0
+      ? [
+          {
+            startOffsetRad: -extStartRad,
+            sweepDeg: ((sweep.sweepRad + extStartRad + extEndRad) * 180) / Math.PI,
+          },
+          { startOffsetRad: 0, sweepDeg: sweep.sweepDeg },
+        ]
+      : [{ startOffsetRad: 0, sweepDeg: sweep.sweepDeg }]
+  const sinkVariants = kind === 'concave' && isCustomProfile ? [2e-3, 0] : [0]
 
   const rawTools: Array<() => Part | null> = []
   const tools: Array<() => Part | null> = []
-  for (const ang of seamAngles) {
-    const radial =
-      ang === 0
-        ? sweep.radialStart
-        : sweep.radialStart.mul(Math.cos(ang)).add(radialPerp.mul(Math.sin(ang))).normalized()
-    const plane = new Plane(center, radial, radial.cross(ax))
-    for (const pad of pads) {
-      const makeRaw = (): Part | null => {
-        try {
-          let arcStart: [number, number, number]
-          let arcMid: [number, number, number]
-          let arcEnd: [number, number, number]
-          let p1: [number, number, number]
-          let p2: [number, number, number]
-          let p3: [number, number, number]
+  for (const sv of sweepVariants) {
+    for (const rawSink of sinkVariants) {
+      for (const ang of seamAngles) {
+        const totalAng = ang + sv.startOffsetRad
+        const radial =
+          totalAng === 0
+            ? sweep.radialStart
+            : sweep.radialStart.mul(Math.cos(totalAng)).add(radialPerp.mul(Math.sin(totalAng))).normalized()
+        const plane = new Plane(center, radial, radial.cross(ax))
+        for (const pad of pads) {
+          const makeRaw = (): Part | null => {
+            try {
+              let arcStart: [number, number, number]
+              let arcMid: [number, number, number]
+              let arcEnd: [number, number, number]
+              let cornerPt: [number, number, number] = [rEdge, 0, 0]
+              let p1: [number, number, number]
+              let p2: [number, number, number]
+              let p3: [number, number, number]
 
-          if (kind === 'convex' && isHole) {
-            // Solid is at r > rEdge, z < 0. Cut spandrel on r in [rInner, rEdge + R], z in [-R, +pad].
-            const rInner = Math.max(1e-3, rEdge - Math.min(pad, rEdge * 0.5))
-            const rOut = rEdge + radius
-            arcStart = [rEdge, -radius, 0]
-            arcMid = [rEdge + radius * (1 - k), -radius * (1 - k), 0]
-            arcEnd = [rOut, 0, 0]
-            p1 = [rOut, pad, 0]
-            p2 = [rInner, pad, 0]
-            p3 = [rInner, -radius, 0]
-          } else if (kind === 'convex' && !isHole) {
-            // Boss top rim: solid is at r < rEdge, z < 0. Cut spandrel on r in [rIn, rEdge + pad], z in [-R, +pad].
-            const rCenter = rEdge - radius
-            const rIn = isOverCenterBoss ? 1e-3 : rCenter
-            const zEnd = isOverCenterBoss
-              ? -radius + Math.sqrt(Math.max(0, radius * radius - (rIn - rCenter) * (rIn - rCenter)))
-              : 0
-            const rOut = rEdge + pad
-            arcStart = [rEdge, -radius, 0]
-            if (isOverCenterBoss) {
-              const thetaEnd = Math.acos(Math.max(-1, Math.min(1, (rIn - rCenter) / radius)))
-              const thetaMid = thetaEnd * 0.5
-              arcMid = [rCenter + radius * Math.cos(thetaMid), -radius + radius * Math.sin(thetaMid), 0]
-            } else {
-              arcMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+              if (kind === 'convex' && isHole) {
+                // Solid is at r > rEdge, z < 0. Cut spandrel on r in [rInner, rEdge + R], z in [-R, +pad].
+                const rInner = Math.max(1e-3, rEdge - Math.min(pad, rEdge * 0.5))
+                const rOut = rEdge + radius
+                arcStart = [rEdge, -radius, 0]
+                arcMid = [rEdge + radius * (1 - k), -radius * (1 - k), 0]
+                arcEnd = [rOut, 0, 0]
+                p1 = [rOut, pad, 0]
+                p2 = [rInner, pad, 0]
+                p3 = [rInner, -radius, 0]
+              } else if (kind === 'convex' && !isHole) {
+                // Boss top rim: solid is at r < rEdge, z < 0. Cut spandrel on r in [rIn, rEdge + pad], z in [-R, +pad].
+                const rCenter = rEdge - radius
+                const rIn = isOverCenterBoss ? 1e-3 : rCenter
+                const zEnd = isOverCenterBoss
+                  ? -radius + Math.sqrt(Math.max(0, radius * radius - (rIn - rCenter) * (rIn - rCenter)))
+                  : 0
+                const rOut = rEdge + pad
+                arcStart = [rEdge, -radius, 0]
+                if (isOverCenterBoss) {
+                  const thetaEnd = Math.acos(Math.max(-1, Math.min(1, (rIn - rCenter) / radius)))
+                  const thetaMid = thetaEnd * 0.5
+                  arcMid = [rCenter + radius * Math.cos(thetaMid), -radius + radius * Math.sin(thetaMid), 0]
+                } else {
+                  arcMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+                }
+                arcEnd = [rIn, zEnd, 0]
+                p1 = [rIn, pad, 0]
+                p2 = [rOut, pad, 0]
+                p3 = [rOut, -radius, 0]
+              } else if (kind === 'concave' && !isHole) {
+                // Boss base fillet: air is at r > rEdge, z > 0. Fuse spandrel slightly embedded into solid.
+                const emb = Math.min(pad * 0.25, rEdge * 0.25, 0.25)
+                const sink = Math.min(rawSink, emb * 0.25)
+                const rIn = Math.max(1e-3, rEdge - emb)
+                const rOut = rEdge + radius - sink
+                arcStart = [rEdge - sink, radius - sink, 0]
+                arcMid = [rEdge + radius * (1 - k) - sink, radius * (1 - k) - sink, 0]
+                arcEnd = [rOut, -sink, 0]
+                cornerPt = [rEdge - sink, -sink, 0]
+                p1 = [rOut, -emb, 0]
+                p2 = [rIn, -emb, 0]
+                p3 = [rIn, radius - sink, 0]
+              } else {
+                // Concave hole bottom: air is at r < rEdge, z > 0. Fuse spandrel slightly embedded into solid.
+                const emb = Math.min(pad * 0.25, 0.25)
+                const sink = Math.min(rawSink, emb * 0.25)
+                const rIn = rEdge - radius + sink
+                const rOut = rEdge + emb
+                arcStart = [rEdge + sink, radius - sink, 0]
+                arcMid = [rEdge - radius * (1 - k) + sink, radius * (1 - k) - sink, 0]
+                arcEnd = [rIn, -sink, 0]
+                cornerPt = [rEdge + sink, -sink, 0]
+                p1 = [rIn, -emb, 0]
+                p2 = [rOut, -emb, 0]
+                p3 = [rOut, radius - sink, 0]
+              }
+
+              const profileEdge = isOverCenterBoss
+                ? ThreePointArc(arcStart, arcMid, arcEnd)
+                : buildFilletProfileCurve(arcStart, arcMid, arcEnd, cornerPt, continuity, fullness)
+              const wire = ops.makeWireRaw([
+                profileEdge,
+                Line(arcEnd, p1),
+                Line(p1, p2),
+                Line(p2, p3),
+                Line(p3, arcStart),
+              ])
+              return ops
+                .makeSketchFromWires([wire], Plane.XY)
+                .on(plane)
+                .revolve(new Axis(center, sweep.revAxisDir), sv.sweepDeg) as Part
+            } catch (err) {
+              if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+              return null
             }
-            arcEnd = [rIn, zEnd, 0]
-            p1 = [rIn, pad, 0]
-            p2 = [rOut, pad, 0]
-            p3 = [rOut, -radius, 0]
-          } else if (kind === 'concave' && !isHole) {
-            // Boss base fillet: air is at r > rEdge, z > 0. Fuse spandrel slightly embedded into solid.
-            const emb = Math.min(pad * 0.25, rEdge * 0.25, 0.25)
-            const rIn = Math.max(1e-3, rEdge - emb)
-            const rOut = rEdge + radius
-            arcStart = [rEdge, radius, 0]
-            arcMid = [rEdge + radius * (1 - k), radius * (1 - k), 0]
-            arcEnd = [rOut, 0, 0]
-            p1 = [rOut, -emb, 0]
-            p2 = [rIn, -emb, 0]
-            p3 = [rIn, radius, 0]
-          } else {
-            // Concave hole bottom: air is at r < rEdge, z > 0. Fuse spandrel slightly embedded into solid.
-            const emb = Math.min(pad * 0.25, 0.25)
-            const rIn = rEdge - radius
-            const rOut = rEdge + emb
-            arcStart = [rEdge, radius, 0]
-            arcMid = [rEdge - radius * (1 - k), radius * (1 - k), 0]
-            arcEnd = [rIn, 0, 0]
-            p1 = [rIn, -emb, 0]
-            p2 = [rOut, -emb, 0]
-            p3 = [rOut, radius, 0]
           }
-
-          const profileEdge = isOverCenterBoss
-            ? ThreePointArc(arcStart, arcMid, arcEnd)
-            : buildFilletProfileCurve(arcStart, arcMid, arcEnd, [rEdge, 0, 0], continuity, fullness)
-          const wire = ops.makeWireRaw([
-            profileEdge,
-            Line(arcEnd, p1),
-            Line(p1, p2),
-            Line(p2, p3),
-            Line(p3, arcStart),
-          ])
-          return ops
-            .makeSketchFromWires([wire], Plane.XY)
-            .on(plane)
-            .revolve(new Axis(center, sweep.revAxisDir), sweep.sweepDeg) as Part
-        } catch (err) {
-          if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
-          return null
+          if (kind === 'concave') {
+            rawTools.push(makeRaw)
+            tools.push(() => trimConcaveByLedgeWalls(ops, makeRaw(), fs, sel))
+          } else {
+            tools.push(makeRaw)
+          }
         }
-      }
-      if (kind === 'concave') {
-        rawTools.push(makeRaw)
-        tools.push(() => trimConcaveByLedgeWalls(ops, makeRaw(), fs, sel))
-      } else {
-        tools.push(makeRaw)
       }
     }
   }
 
   const spandrelArea = (1 - Math.PI / 4) * radius * radius
-  const maxVol = Math.max(1e-7, sweep.sweepRad * (rEdge + radius) * spandrelArea * 1.2)
+  const effSweepRad = sweep.sweepRad + extStartRad + extEndRad
+  const maxVol = Math.max(1e-7, effSweepRad * (rEdge + radius) * spandrelArea * 1.25)
   return {
     mode: kind === 'convex' ? 'cut' : 'fuse',
     tools,
     maxVol,
     rawFuseClip: kind === 'concave' ? { tools: rawTools, faces: fs } : undefined,
   }
+}
+
+function buildCircularEdgeFillet(
+  ops: ForgeOps,
+  e: Edge,
+  radius: number,
+  sel: readonly Edge[],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): ForgeFilletOp | null {
+  const spec = extractCircularArcSpec(e)
+  if (!spec) return null
+  return buildCircularEdgeFilletFromSpec(ops, spec, radius, sel, continuity, fullness)
+}
+
+/**
+ * Merge contiguous selected edges lying on the same cylinder+plane circle (including split
+ * NURBS `bspline` segments and tiny Boolean seam slivers) into a single continuous revolved
+ * sweep so multi-segment open/closed circular seams build as one clean fillet.
+ */
+function buildMergedCoCircularFillets(
+  ops: ForgeOps,
+  sel: readonly Edge[],
+  radii: readonly number[],
+  claimed: ReadonlySet<number>,
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): Array<{ op: ForgeFilletOp; indices: number[] }> {
+  interface GroupEntry {
+    idx: number
+    spec: CylinderPlaneArcSpec
+    radius: number
+  }
+  const groups = new Map<string, GroupEntry[]>()
+  for (let i = 0; i < sel.length; i++) {
+    if (claimed.has(i)) continue
+    const spec = extractCircularArcSpec(sel[i])
+    if (!spec || !spec.fPlane || spec.sweep.isFullCircle) continue
+    const key = `${spec.fCyl._f}:${spec.fPlane._f}:${spec.kind}:${Math.round(radii[i] * 1e4)}`
+    const arr = groups.get(key)
+    if (arr) arr.push({ idx: i, spec, radius: radii[i] })
+    else groups.set(key, [{ idx: i, spec, radius: radii[i] }])
+  }
+
+  const out: Array<{ op: ForgeFilletOp; indices: number[] }> = []
+  for (const entries of groups.values()) {
+    if (entries.length < 2) continue
+    const first = entries[0].spec
+    const ax = first.ax
+    const rEdge = first.rEdge
+    const ref = Math.abs(ax.x) < 0.9 ? new Vector(1, 0, 0) : new Vector(0, 1, 0)
+    const uRef = ax.cross(ref).normalized()
+    const vRef = ax.cross(uRef).normalized()
+
+    const rawSegs = entries.map((ent) => {
+      let a0 = Math.atan2(ent.spec.sweep.radialStart.dot(vRef), ent.spec.sweep.radialStart.dot(uRef))
+      if (a0 < 0) a0 += 2 * Math.PI
+      return {
+        idx: ent.idx,
+        a0,
+        a1: a0 + ent.spec.sweep.sweepRad,
+        spec: ent.spec,
+        radius: ent.radius,
+      }
+    })
+    rawSegs.sort((a, b) => a.a0 - b.a0)
+
+    const gapTol = Math.max(0.015, 0.15 / rEdge)
+    interface Run {
+      a0: number
+      a1: number
+      indices: number[]
+      spec: CylinderPlaneArcSpec
+      radius: number
+    }
+    const runs: Run[] = []
+    for (const seg of rawSegs) {
+      const prev = runs.length > 0 ? runs[runs.length - 1] : null
+      if (prev && seg.a0 <= prev.a1 + gapTol) {
+        prev.a1 = Math.max(prev.a1, seg.a1)
+        prev.indices.push(seg.idx)
+      } else {
+        runs.push({ a0: seg.a0, a1: seg.a1, indices: [seg.idx], spec: seg.spec, radius: seg.radius })
+      }
+    }
+    // Wrap-merge last run into first run across the 0 / 2pi seam if contiguous.
+    if (runs.length > 1) {
+      const last = runs[runs.length - 1]
+      const head = runs[0]
+      if (head.a0 + 2 * Math.PI <= last.a1 + gapTol) {
+        last.a1 = Math.max(last.a1, head.a1 + 2 * Math.PI)
+        last.indices.push(...head.indices)
+        runs.shift()
+      }
+    }
+
+    for (const run of runs) {
+      if (run.indices.length < 2) continue
+      const totalSweep = Math.min(2 * Math.PI, run.a1 - run.a0)
+      const isFullCircle = totalSweep >= 2 * Math.PI - gapTol
+      const radialStart = uRef.mul(Math.cos(run.a0)).add(vRef.mul(Math.sin(run.a0))).normalized()
+      const mergedSweep: ArcSweepInfo = {
+        isFullCircle,
+        radialStart,
+        revAxisDir: ax,
+        sweepRad: isFullCircle ? 2 * Math.PI : totalSweep,
+        sweepDeg: isFullCircle ? 360 : (totalSweep * 180) / Math.PI,
+      }
+      const mergedSpec: CylinderPlaneArcSpec = { ...run.spec, sweep: mergedSweep }
+      const op = buildCircularEdgeFilletFromSpec(ops, mergedSpec, run.radius, sel, continuity, fullness)
+      if (op) out.push({ op, indices: run.indices })
+    }
+  }
+  return out
 }
 
 function buildStraightEdgeFillet(
@@ -2229,8 +2654,7 @@ function buildStraightEdgeFillet(
         fs.every((f) => f.isPlanar) &&
         g.geomType === 'line' &&
         g.convexity === 'concave' &&
-        [...g.faces()].every((f) => f.isPlanar) &&
-        isConvexCornerConcavePair(e, g, v.point)
+        [...g.faces()].every((f) => f.isPlanar)
       ) {
         return true
       }
@@ -2264,7 +2688,7 @@ function buildStraightEdgeFillet(
         buildConvexPlanarFillet(part, ops, e, fs, radius, edges, i, continuity, fullness)
       )
     }
-    return buildConcavePlanarFillet(part, ops, e, fs, radius, edges)
+    return buildConcavePlanarFillet(part, ops, e, fs, radius, edges, continuity, fullness, i)
   }
 
   return buildCurvedStraightFillet(part, ops, e, fs, radius, kind === 'convex')
@@ -3223,6 +3647,11 @@ export function applyForgeFillets(
       claimed.add(i)
     }
   }
+  const mergedCoCirc = buildMergedCoCircularFillets(ops, sel, radii, claimed, continuity, fullness)
+  for (const m of mergedCoCirc) {
+    forgeOps.push(m.op)
+    for (const idx of m.indices) claimed.add(idx)
+  }
   for (let i = 0; i < sel.length; i++) {
     if (claimed.has(i)) continue
     const built =
@@ -3440,7 +3869,8 @@ export function applyForgeFillets(
           const afterVol = Number(candidate._props(propAcc).volume)
           if (isRemoving && !(afterVol > 1e-4)) continue
           const delta = isRemoving ? before - afterVol : afterVol - before
-          if (!(delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before)) continue
+          const minDelta = op.minVol ?? 1e-7
+          if (!(delta > minDelta && delta <= op.maxVol * 1.05 + 1e-4 * before)) continue
           if (!checkStrictHere) {
             after = candidate
             afterVolAccepted = afterVol

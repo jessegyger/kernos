@@ -6674,15 +6674,21 @@ export class Part extends _Body {
     }
     try {
       const native = _withFinerRounds(attempt)
-      const riskCheck = nearLimit || roundCheck.fill > 0.5 || touchesInnerLoop()
+      const hasCurvedAdjFace = sel.some((e) =>
+        [...e.faces()].some((f) => f.geomType !== 'plane' && f.geomType !== 'cylinder'),
+      )
+      const riskCheck = nearLimit || roundCheck.fill > 0.5 || hasCurvedAdjFace || touchesInnerLoop()
       // `attempt()` already verified `_checkVolumeChange` and `_solidProblem(after, nearLimit)`.
-      // Only validate when near a face limit, >50% fill, or hole rim where silent rollovers occur;
-      // use fast `isValid()` during live drag preview and full strict `check(2)` on commit.
-      const nativeOk = riskCheck
-        ? isForgePreviewMode()
-          ? native.isValid()
-          : native.isValid({ strict: true })
-        : true
+      // Always run the ~0.02ms `_shapeProblem()` topology check, and full `isValid()` whenever near
+      // a face limit, >50% fill, curved/revolved adjacent face, or hole rim where silent trim-loop
+      // corruption turns the solid into unshaded wireframe.
+      const nativeOk =
+        native._shapeProblem() === null &&
+        (riskCheck
+          ? isForgePreviewMode()
+            ? native.isValid()
+            : native.isValid({ strict: true })
+          : true)
       if (!nativeOk) {
         const rolled = tryForge()
         if (rolled !== null) return rolled
