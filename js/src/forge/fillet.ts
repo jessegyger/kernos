@@ -3388,9 +3388,9 @@ export function applyForgeFillets(
   // - Uses `_shapeProblem() === null` (~0.02ms) on intermediate steps instead of `isValid()`
   //   (~20ms numerical `_props(1e-4)` integration per step), preserving SMLib's zero-integration
   //   chain-of-Booleans fast path.
-  // - Batches consecutive `mode === 'cut'` ops into a single `state.cut(batchTools)` call
-  //   (1 B-Rep copy + 1 `_booleanProblem` pass instead of N), falling back seamlessly to
-  //   per-op sequential cuts if the batch fails.
+  // - Runs each cutter sequentially so SMLib's per-tool `_unionOrCutProblem` catches any silent
+  //   coplanar/overlapping no-op and retries the perturbed backup cutter (multi-tool `cut(batch)`
+  //   hides individual no-op cuts whenever other tools in the batch remove volume).
   // - In commit mode, runs full `isValid()` + `check(2)` once on the final solid (re-running
   //   with `strictPerStep = true` automatically if the final solid is not strictly clean).
   const isShapeSound = (p: Part): boolean => {
@@ -3408,66 +3408,13 @@ export function applyForgeFillets(
       return inputStrictCached
     }
     const propAcc = _forgePreviewMode ? 1e-2 : strictPerStep ? 1e-6 : 1e-4
-    const initVol = cachedPartVolume(state, propAcc)
-    let curVol = initVol
+    let curVol = cachedPartVolume(state, propAcc)
     let curSolids = [...state.solids()].length
-    const skipIntermediateVol = _forgePreviewMode && forgeOps.length > 1
-    let totalMaxVol = 0
-    for (const op of forgeOps) totalMaxVol += op.maxVol
 
     for (let opIdx = 0; opIdx < forgeOps.length; opIdx++) {
-      // In live preview mode, batch 2+ consecutive `cut` ops into a single `state.cut(batchTools)`
-      // Boolean call (1 B-Rep copy + 1 `_booleanProblem` pass instead of N); Commit stays on the
-      // per-op sequential loop so strict topology & face counts remain 100% identical.
-      if (_forgePreviewMode && !strictPerStep && forgeOps[opIdx].mode === 'cut') {
-        let batchEnd = opIdx + 1
-        while (batchEnd < forgeOps.length && forgeOps[batchEnd].mode === 'cut') batchEnd++
-        if (batchEnd - opIdx >= 2) {
-          const batchTools: Part[] = []
-          let allBuilt = true
-          for (let bi = opIdx; bi < batchEnd; bi++) {
-            const t = forgeOps[bi].tools[0]?.()
-            if (!t) {
-              allBuilt = false
-              break
-            }
-            batchTools.push(t)
-          }
-          if (allBuilt) {
-            try {
-              const candidate = state.cut(batchTools)
-              const isFinalBatch = batchEnd === forgeOps.length
-              if (
-                [...candidate.faces()].length > 0 &&
-                isShapeSound(candidate) &&
-                [...candidate.solids()].length === curSolids
-              ) {
-                let volOk = true
-                let afterVol = curVol
-                if (isFinalBatch) {
-                  afterVol = Number(candidate._props(propAcc).volume)
-                  const delta = initVol - afterVol
-                  volOk = afterVol > 1e-4 && delta > 1e-7 && delta <= totalMaxVol * 1.05 + 1e-4 * initVol
-                }
-                if (volOk) {
-                  state = candidate
-                  curVol = afterVol
-                  lastOpClean = true
-                  opIdx = batchEnd - 1
-                  continue
-                }
-              }
-            } catch (err) {
-              if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
-            }
-          }
-        }
-      }
-
       const op = forgeOps[opIdx]
       const isLastOp = opIdx === forgeOps.length - 1
       const checkStrictHere = !_forgePreviewMode && (strictPerStep || isLastOp)
-      const checkVolHere = !skipIntermediateVol || isLastOp
       const checkFullValidHere = strictPerStep || (isLastOp && !_forgePreviewMode)
       const before = curVol
       const beforeSolids = curSolids
@@ -3490,19 +3437,10 @@ export function applyForgeFillets(
           if (isRemoving && [...candidate.faces()].length === 0) break
           if (checkFullValidHere ? !candidate.isValid() : !isShapeSound(candidate)) continue
           if ([...candidate.solids()].length !== beforeSolids) continue
-          let afterVol = before
-          if (checkVolHere) {
-            afterVol = Number(candidate._props(propAcc).volume)
-            if (isRemoving && !(afterVol > 1e-4)) continue
-            const refVol = skipIntermediateVol ? initVol : before
-            const maxAllowed = skipIntermediateVol ? totalMaxVol : op.maxVol
-            const delta = skipIntermediateVol
-              ? Math.abs(refVol - afterVol)
-              : isRemoving
-                ? before - afterVol
-                : afterVol - before
-            if (!(delta > 1e-7 && delta <= maxAllowed * 1.05 + 1e-4 * refVol)) continue
-          }
+          const afterVol = Number(candidate._props(propAcc).volume)
+          if (isRemoving && !(afterVol > 1e-4)) continue
+          const delta = isRemoving ? before - afterVol : afterVol - before
+          if (!(delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before)) continue
           if (!checkStrictHere) {
             after = candidate
             afterVolAccepted = afterVol
@@ -3547,14 +3485,9 @@ export function applyForgeFillets(
             if (!candidate) continue
             if (checkFullValidHere ? !candidate.isValid() : !isShapeSound(candidate)) continue
             if ([...candidate.solids()].length !== beforeSolids) continue
-            let afterVol = before
-            if (checkVolHere) {
-              afterVol = Number(candidate._props(propAcc).volume)
-              const refVol = skipIntermediateVol ? initVol : before
-              const maxAllowed = skipIntermediateVol ? totalMaxVol : op.maxVol
-              const delta = skipIntermediateVol ? Math.abs(afterVol - refVol) : afterVol - before
-              if (!(delta > 1e-7 && delta <= maxAllowed * 1.05 + 1e-4 * refVol)) continue
-            }
+            const afterVol = Number(candidate._props(propAcc).volume)
+            const delta = afterVol - before
+            if (!(delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before)) continue
             if (!checkStrictHere) {
               after = candidate
               afterVolAccepted = afterVol
