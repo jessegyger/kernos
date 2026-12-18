@@ -431,6 +431,15 @@ test('mitred corners', () => {
   assert.ok(notched._like(_take(h)).isValid())
   const hexagon = RegularPolygon(10, 6).extrude(5) as Part
   assert.equal(hexagon.fillet(hexagon.edges(), 1, { corners: 'mitre' }).faces().length, 26)
+  // all-concave 3-edge pocket corner also mitres cleanly (SmFilletConvexNxNCorner handles all-concave too)
+  const pocket = Box(20, 20, 20).cut(Box(10, 10, 10).translate(0, 0, 8))
+  const concaveCornerEdges = [...pocket.edges()].filter((e) =>
+    [...e.vertices()].some((v) => Math.hypot(v.point.x + 5, v.point.y + 5, v.point.z - 3) < 0.1),
+  )
+  assert.equal(concaveCornerEdges.length, 3)
+  const concaveMitred = pocket.fillet(concaveCornerEdges, 1.5, { corners: 'mitre' })
+  assert.ok(concaveMitred.isValid({ strict: true }))
+  assert.equal(concaveMitred.faces().length, 14)
   // where no corner takes a mitre, and for other styles
   assert.throws(() => cube.fillet(cube.edges().filter((e) => e.center().z > 9), 2, { corners: 'mitre' }), { name: 'RangeError', message: /the selection has none/ })
   assert.throws(() => cube.fillet(cube.edges(), 2, { corners: 'round' as never }), { name: 'RangeError', message: /corners must be "patch" or "mitre"/ })

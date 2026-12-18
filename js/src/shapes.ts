@@ -78,7 +78,12 @@ import { nurbsSurface, ruled } from './surfaces.ts'
 import { _checked, _flatten, _push, _warp } from './shaping.ts'
 import { _matchEdge, _mergeFaces } from './sheet_edit.ts'
 import { Polygon, Rectangle } from './sketches.ts'
-import { applyForgeFillets, isForgePreviewMode } from './forge/fillet.ts'
+import {
+  applyForgeFillets,
+  isForgePreviewMode,
+  noteForgePreviewFallback,
+  shouldSkipNativeInForgePreview,
+} from './forge/fillet.ts'
 import { applyForgeChamfers } from './forge/chamfer.ts'
 import { applyForgeSharpOffset } from './forge/offset.ts'
 import {
@@ -6586,9 +6591,12 @@ export class Part extends _Body {
       }
       return result
     }
+    const forgeBrepId = this._h.id
+    const forgeSelKey = `${cont ?? 0}:${fullness.toFixed(2)}:${sel.map((e) => e._identity()).sort().join(',')}`
+    const maxSelRadius = Math.max(...radii)
     const tryForge = (): Part | null => {
-      if (cont !== null || varies || setBack || mitre) return null
-      return applyForgeFillets(
+      if (varies || setBack || mitre) return null
+      const res = applyForgeFillets(
         this,
         {
           copyPart: (p) => p._like(p._copyBrep()),
@@ -6598,18 +6606,21 @@ export class Part extends _Body {
         sel,
         radii,
         fullness,
+        cont === 2 ? 'G2' : cont === 3 ? 'G3' : cont === 1 ? 'G1' : null,
       )
+      if (res !== null) noteForgePreviewFallback(forgeBrepId, forgeSelKey, maxSelRadius)
+      return res
     }
-    // Fast pre-check: if `_checkRoundSizes` already detected an edge-to-edge overlap OR a
-    // convex circular hole edge's tangent circle clearly crosses past a straight boundary of
-    // its planar face, SMLib's native rolling-ball solver will fail (often after chewing for
-    // several seconds on multi-edge selections). Try Forge first; fall back to native if null.
+    // Fast pre-check: if this drag session already entered the Forge zone at a smaller radius,
+    // or if `_checkRoundSizes` already detected an edge-to-edge overlap / circular hole overflow,
+    // jump straight to Forge without burning 150-300ms on a doomed native SMLib attempt.
     if (
-      cont === null &&
-      !varies &&
-      !setBack &&
-      !mitre &&
-      (roundCheck.overlapError !== null || _willCircularHoleOverflowPlanarFace(sel, radii))
+      shouldSkipNativeInForgePreview(forgeBrepId, forgeSelKey, maxSelRadius) ||
+      (cont === null &&
+        !varies &&
+        !setBack &&
+        !mitre &&
+        (roundCheck.overlapError !== null || _willCircularHoleOverflowPlanarFace(sel, radii)))
     ) {
       const rolledFirst = tryForge()
       if (rolledFirst !== null) return rolledFirst
@@ -6657,10 +6668,15 @@ export class Part extends _Body {
     }
     try {
       const native = _withFinerRounds(attempt)
-      const needStrict = !isForgePreviewMode() && (nearLimit || roundCheck.fill > 0.5 || touchesInnerLoop())
+      const riskCheck = nearLimit || roundCheck.fill > 0.5 || touchesInnerLoop()
       // `attempt()` already verified `_checkVolumeChange` and `_solidProblem(after, nearLimit)`.
-      // Only run full strict `check(2)` when near a face limit or hole rim where silent rollovers occur.
-      const nativeOk = needStrict ? native.isValid({ strict: true }) : true
+      // Only validate when near a face limit, >50% fill, or hole rim where silent rollovers occur;
+      // use fast `isValid()` during live drag preview and full strict `check(2)` on commit.
+      const nativeOk = riskCheck
+        ? isForgePreviewMode()
+          ? native.isValid()
+          : native.isValid({ strict: true })
+        : true
       if (!nativeOk) {
         const rolled = tryForge()
         if (rolled !== null) return rolled
@@ -9515,10 +9531,12 @@ function _cornerStyle(operation: string, corners: string): boolean {
   return corners !== 'patch'
 }
 
-/** The corners `corners: "mitre"` mitres: where three of `edges` meet, all convex, and no other edge
- * (the kernel mitres those only: SmFilletConvexNxNCorner). */
+/** The corners `corners: "mitre"` mitres: where three of `edges` meet, all convex or all concave, and
+ * no other edge (the kernel mitres those only: SmFilletConvexNxNCorner). */
 export function _mitredCorners(edges: readonly Edge[]): Vector[] {
   const rounded = new Set(edges.map((e) => e._identity()))
+  const convexities = _convexities(edges)
+  const kinds = new Map(edges.map((e, i) => [e._identity(), convexities[i]] as const))
   const seen = new Set<string>()
   const out: Vector[] = []
   for (const e of edges) {
@@ -9526,7 +9544,11 @@ export function _mitredCorners(edges: readonly Edge[]): Vector[] {
       if (seen.has(v._identity())) continue
       seen.add(v._identity())
       const at = [...v.edges()]
-      if (at.length === 3 && at.every((x) => rounded.has(x._identity())) && at.every((x) => x.convexity === 'convex')) out.push(v.point)
+      if (at.length !== 3 || !at.every((x) => rounded.has(x._identity()))) continue
+      const kind = kinds.get(at[0]._identity())
+      if ((kind === 'convex' || kind === 'concave') && at.every((x) => kinds.get(x._identity()) === kind)) {
+        out.push(v.point)
+      }
     }
   }
   return out
@@ -9536,7 +9558,7 @@ export function _mitredCorners(edges: readonly Edge[]): Vector[] {
 function _requireMitredCorners(operation: string, edges: readonly Edge[]): void {
   if (!_mitredCorners(edges).length) {
     throw new RangeError(
-      `${operation}: corners="mitre" mitres the corners where three rounded convex edges meet and no other edge, and the selection has none (round all three edges of a corner)`,
+      `${operation}: corners="mitre" mitres the corners where three rounded convex or three rounded concave edges meet and no other edge, and the selection has none (round all three edges of a corner)`,
     )
   }
 }

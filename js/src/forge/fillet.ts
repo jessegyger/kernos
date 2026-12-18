@@ -6,7 +6,7 @@
 
 import { ModelingError, _crashOf, _isCrash } from '../kernel.ts'
 import { Axis, Plane, Vector, _radians } from '../geometry.ts'
-import { Line, Spline, ThreePointArc } from '../curves.ts'
+import { Bezier, Line, Spline, ThreePointArc } from '../curves.ts'
 import { loft } from '../operations.ts'
 import type { Edge, Face, Part, Sketch, Wire } from '../shapes.ts'
 
@@ -17,7 +17,7 @@ export interface ForgeOps {
 }
 
 interface ForgeFilletOp {
-  mode: 'cut' | 'fuse'
+  mode: 'cut' | 'fuse' | 'intersect'
   tools: Array<() => Part | null>
   maxVol: number
   /** Optional raw untrimmed tools + ledge faces for fuse-then-clip fallback when a pre-trimmed tool hits a coplanar face. */
@@ -103,6 +103,89 @@ export function openAirEndMargin(
   return 0
 }
 
+export type ForgeContinuity = 'G1' | 'G2' | 'G3' | null
+
+function buildFilletBezierPoints(
+  arcStart: [number, number, number],
+  arcEnd: [number, number, number],
+  cornerPt: [number, number, number],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): [number, number, number][] {
+  const lerp = (a: [number, number, number], b: [number, number, number], f: number): [number, number, number] => [
+    a[0] + (b[0] - a[0]) * f,
+    a[1] + (b[1] - a[1]) * f,
+    0,
+  ]
+  const w = Math.max(0.25, Math.min(1.65, Number.isFinite(fullness) ? fullness : 1.0))
+  if (continuity === 'G3') {
+    // Degree-7 Bezier with 4 collinear points on each leg -> exact G3 (kappa = 0, dkappa/ds = 0 at both ends).
+    const f1 = Math.max(0.08, Math.min(0.45, 0.28 * w))
+    const f2 = Math.max(0.16, Math.min(0.72, 0.56 * w))
+    const f3 = Math.max(0.24, Math.min(0.94, 0.84 * w))
+    return [
+      arcStart,
+      lerp(arcStart, cornerPt, f1),
+      lerp(arcStart, cornerPt, f2),
+      lerp(arcStart, cornerPt, f3),
+      lerp(arcEnd, cornerPt, f3),
+      lerp(arcEnd, cornerPt, f2),
+      lerp(arcEnd, cornerPt, f1),
+      arcEnd,
+    ]
+  }
+  // G2 or Custom weight: degree-5 Bezier with 3 collinear points on each leg -> exact G2 (kappa = 0 at both ends).
+  const f1 = Math.max(0.10, Math.min(0.55, 0.36 * w))
+  const f2 = Math.max(0.20, Math.min(0.94, 0.74 * w))
+  return [
+    arcStart,
+    lerp(arcStart, cornerPt, f1),
+    lerp(arcStart, cornerPt, f2),
+    lerp(arcEnd, cornerPt, f2),
+    lerp(arcEnd, cornerPt, f1),
+    arcEnd,
+  ]
+}
+
+function splitBezierFirstHalf(
+  pts: readonly [number, number, number][],
+  t: number,
+): [number, number, number][] {
+  const left: [number, number, number][] = [pts[0]]
+  let cur = pts.map((p) => [p[0], p[1], p[2]] as [number, number, number])
+  while (cur.length > 1) {
+    const next: [number, number, number][] = []
+    for (let i = 0; i < cur.length - 1; i++) {
+      next.push([
+        cur[i][0] + (cur[i + 1][0] - cur[i][0]) * t,
+        cur[i][1] + (cur[i + 1][1] - cur[i][1]) * t,
+        cur[i][2] + (cur[i + 1][2] - cur[i][2]) * t,
+      ])
+    }
+    left.push(next[0])
+    cur = next
+  }
+  return left
+}
+
+function buildFilletProfileCurve(
+  arcStart: [number, number, number],
+  arcMid: [number, number, number],
+  arcEnd: [number, number, number],
+  cornerPt: [number, number, number],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): Edge {
+  const isCustomWeight = Math.abs(fullness - 1.0) > 1e-3
+  if (!continuity && !isCustomWeight) {
+    return ThreePointArc(arcStart, arcMid, arcEnd)
+  }
+  if (continuity === 'G1' && !isCustomWeight) {
+    return ThreePointArc(arcStart, arcMid, arcEnd)
+  }
+  return Bezier(buildFilletBezierPoints(arcStart, arcEnd, cornerPt, continuity, fullness))
+}
+
 function extrudeSection(
   ops: ForgeOps,
   plane: Plane,
@@ -116,11 +199,13 @@ function extrudeSection(
   backEnd: Vector,
   cornerPt: Vector,
   backStart: Vector,
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
 ): Part | null {
   const loc = (p: Vector): [number, number, number] => [p.sub(c).dot(x), p.sub(c).dot(y), 0]
   try {
     const wire = ops.makeWireRaw([
-      ThreePointArc(loc(arcStart), loc(arcMid), loc(arcEnd)),
+      buildFilletProfileCurve(loc(arcStart), loc(arcMid), loc(arcEnd), [0, 0, 0], continuity, fullness),
       Line(loc(arcEnd), loc(backEnd)),
       Line(loc(backEnd), loc(cornerPt)),
       Line(loc(cornerPt), loc(backStart)),
@@ -280,6 +365,8 @@ export interface ConcaveMiterCut {
   cutNormal: Vector
   extBack: number
   isStart: boolean
+  /** When set, clips the cutter cleanly against a convex cylindrical wall instead of a flat plane. */
+  cylinderClip?: { origin: Vector; axis: Vector; radius: number }
 }
 
 export function findConcaveMiterCuts(
@@ -289,6 +376,7 @@ export function findConcaveMiterCuts(
   edges: readonly Edge[],
   i: number,
   extBack: number,
+  filletRadius = 0,
 ): ConcaveMiterCut[] {
   const cuts: ConcaveMiterCut[] = []
   const eId = e._identity()
@@ -348,7 +436,7 @@ export function findConcaveMiterCuts(
       const sharesFace = gFaces.some((f) => fIds.has(f._identity()))
       if (!sharesFace) continue
       const wallFace = gFaces.find((f) => !fIds.has(f._identity()))
-      if (!wallFace || !wallFace.isPlanar) continue
+      if (!wallFace) continue
       let nWall: Vector
       try {
         nWall = wallFace.normalAt(vPt)
@@ -356,15 +444,77 @@ export function findConcaveMiterCuts(
         continue
       }
       if (tOut.dot(nWall) <= 1e-3) continue
-      const uRaw = tOut.cross(nWall)
-      if (uRaw.length <= 1e-6) continue
-      cuts.push({
-        vPt,
-        bisInPlane: uRaw.normalized(),
-        cutNormal: nWall.neg(),
-        extBack: 0,
-        isStart,
-      })
+      if (wallFace.isPlanar) {
+        const uRaw = tOut.cross(nWall)
+        if (uRaw.length <= 1e-6) continue
+        cuts.push({
+          vPt,
+          bisInPlane: uRaw.normalized(),
+          cutNormal: nWall.neg(),
+          extBack: 0,
+          isStart,
+        })
+      } else if (wallFace.geomType === 'cylinder') {
+        try {
+          const sInfo = wallFace._surfaceInfo()
+          const cylOrigin = new Vector(sInfo.placement.origin)
+          const cylAxis = new Vector(sInfo.placement.z_dir).normalized()
+          const cylRadius = Number(sInfo.radius)
+          if (!(cylRadius > 1e-4)) continue
+          const toPt = vPt.sub(cylOrigin)
+          const radial = toPt.sub(cylAxis.mul(toPt.dot(cylAxis)))
+          if (radial.length <= 1e-6 || nWall.dot(radial.normalized()) <= 0.5) continue
+          const wallId = wallFace._identity()
+          const cylRimSelected = others.some((og) => [...og.faces()].some((f) => f._identity() === wallId))
+          if (cylRimSelected) {
+            // The cylinder rim is also selected: extend the straight cutter into the cylinder's
+            // bridge sector and miter it cleanly along the radial plane `cylCenter -> vPt` so it
+            // never cuts into the cylinder's outer revolve, removes the pie-slice wedge at large
+            // radii, and preserves a continuous flat top bridge at medium radii.
+            const sideFace = fs.find((f) => Math.abs(f.normalAt(vPt).normalized().dot(cylAxis)) < 0.5)
+            const radUnit = radial.normalized()
+            const rawCutNormal = cylAxis.cross(radUnit)
+            if (sideFace && rawCutNormal.length > 1e-6) {
+              const nSide = sideFace.normalAt(vPt).normalized()
+              const cutNormal = rawCutNormal.dot(nSide) >= 0 ? rawCutNormal.normalized() : rawCutNormal.normalized().neg()
+              const distToCenter = Math.max(0, cylOrigin.sub(vPt).dot(tOut.neg()))
+              cuts.push({
+                vPt,
+                bisInPlane: radUnit,
+                cutNormal,
+                extBack: distToCenter > 1e-3 ? distToCenter : Math.max(extBack, cylRadius),
+                isStart,
+              })
+              // Preserve the cylinder's flat-top core (radius `cylRadius - filletRadius`) so
+              // wide straight cutters never carve crescent notches into the cylinder's flat top.
+              const coreRadius = cylRadius - filletRadius
+              if (filletRadius > 1e-4 && coreRadius > 0.5) {
+                cuts.push({
+                  vPt,
+                  bisInPlane: cylAxis,
+                  cutNormal: nWall.neg(),
+                  extBack: 0,
+                  isStart,
+                  cylinderClip: { origin: cylOrigin, axis: cylAxis, radius: coreRadius },
+                })
+              }
+              continue
+            }
+          }
+          // Convex cylindrical obstructing wall (rim not selected): trim the cutter cleanly
+          // against the cylinder surface so the fillet terminates with a smooth curved intersection.
+          cuts.push({
+            vPt,
+            bisInPlane: cylAxis,
+            cutNormal: nWall.neg(),
+            extBack: 0,
+            isStart,
+            cylinderClip: { origin: cylOrigin, axis: cylAxis, radius: cylRadius },
+          })
+        } catch {
+          // Ignore if surface info unavailable
+        }
+      }
     }
   }
   return cuts
@@ -388,14 +538,29 @@ export function trimToolByMiterCuts(
   const half = sz * 0.5
   for (const mc of cuts) {
     try {
-      const plane = new Plane(mc.vPt, mc.bisInPlane, mc.cutNormal)
-      const wire = ops.makeWireRaw([
-        Line([-half, -half, 0], [half, -half, 0]),
-        Line([half, -half, 0], [half, half, 0]),
-        Line([half, half, 0], [-half, half, 0]),
-        Line([-half, half, 0], [-half, -half, 0]),
-      ])
-      const clipper = ops.makeSketchFromWires([wire], Plane.XY).on(plane).extrude(sz) as Part
+      let clipper: Part
+      if (mc.cylinderClip) {
+        const { origin, axis, radius: r } = mc.cylinderClip
+        const ref = Math.abs(axis.x) < 0.9 ? new Vector(1, 0, 0) : new Vector(0, 1, 0)
+        const xDir = ref.sub(axis.mul(ref.dot(axis))).normalized()
+        // Project vPt onto cylinder axis so the extruded cylinder reliably spans the cutter
+        const axisMid = origin.add(axis.mul(mc.vPt.sub(origin).dot(axis)))
+        const plane = new Plane(axisMid.sub(axis.mul(half)), xDir, axis)
+        const wire = ops.makeWireRaw([
+          ThreePointArc([r, 0, 0], [0, r, 0], [-r, 0, 0]),
+          ThreePointArc([-r, 0, 0], [0, -r, 0], [r, 0, 0]),
+        ])
+        clipper = ops.makeSketchFromWires([wire], Plane.XY).on(plane).extrude(sz) as Part
+      } else {
+        const plane = new Plane(mc.vPt, mc.bisInPlane, mc.cutNormal)
+        const wire = ops.makeWireRaw([
+          Line([-half, -half, 0], [half, -half, 0]),
+          Line([half, -half, 0], [half, half, 0]),
+          Line([half, half, 0], [-half, half, 0]),
+          Line([-half, half, 0], [-half, -half, 0]),
+        ])
+        clipper = ops.makeSketchFromWires([wire], Plane.XY).on(plane).extrude(sz) as Part
+      }
       cur = cur.cut(clipper)
     } catch (err) {
       if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
@@ -640,6 +805,8 @@ function buildConvexPlanarFillet(
   radius: number,
   edges: readonly Edge[],
   edgeIndex: number,
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
 ): ForgeFilletOp | null {
   const c = e.start
   const t = e.end.sub(e.start).normalized()
@@ -750,7 +917,7 @@ function buildConvexPlanarFillet(
     marginEnd = Math.max(marginEnd, Math.max(0, maxT - e.length) + 0.5)
   }
 
-  const miterCuts = findConcaveMiterCuts(e, fs, t, edges, edgeIndex, Math.max(radius * 3, 20))
+  const miterCuts = findConcaveMiterCuts(e, fs, t, edges, edgeIndex, Math.max(radius * 3, 20), radius)
   for (const mc of miterCuts) {
     if (mc.isStart) {
       marginStart = Math.max(marginStart, mc.extBack)
@@ -778,7 +945,22 @@ function buildConvexPlanarFillet(
     const b0 = a0.add(n0.mul(pad))
     const b1 = a1.add(n1.mul(pad))
     const cornerOut = c.add(midDir.mul(pad * 2))
-    const raw = extrudeSection(ops, plane, c, x, y, totalLen, a0, midUse, a1, b1, cornerOut, b0)
+    const raw = extrudeSection(
+      ops,
+      plane,
+      c,
+      x,
+      y,
+      totalLen,
+      a0,
+      midUse,
+      a1,
+      b1,
+      cornerOut,
+      b0,
+      continuity,
+      fullness,
+    )
     return trimToolByMiterCuts(ops, raw, miterCuts)
   }
 
@@ -1483,11 +1665,334 @@ function buildFaceConsumingPairFillet(
   return null
 }
 
+/**
+ * Exact 360-degree cylinder-dome + tab envelope fillet for an open convex circular rim
+ * joined to two parallel straight tab side edges on the same planar cap face.
+ *
+ * Instead of stopping the cylinder revolve at the tab junction and trying to miter/clip
+ * straight tab cutters inside the bridge sector (which leaves petal slits and radial cliff
+ * walls at large radii), this builds the exact De Morgan union `S_cyl_dome ∪ S_tab`
+ * (full 360° revolved dome fused with the extruded filleted tab cross-section) and
+ * intersects it with `part`. That preserves every hole/pocket on `part`, keeps a continuous
+ * flat bridge at small/medium radii, and flows seamlessly into a full 360° dome at large radii.
+ */
+function buildCylinderTabEnvelopeFillet(
+  part: Part,
+  ops: ForgeOps,
+  sel: readonly Edge[],
+  radii: readonly number[],
+  claimed: ReadonlySet<number>,
+  arcIdx: number,
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
+): { op: ForgeFilletOp; indices: [number, number, number] } | null {
+  const eArc = sel[arcIdx]
+  if (eArc.geomType !== 'circle' || eArc.convexity !== 'convex') return null
+  if (eArc.start.sub(eArc.end).length <= 1e-3) return null // must be open arc meeting tab
+  const radius = radii[arcIdx]
+  if (!(radius > 1e-6)) return null
+
+  const arcFs = [...eArc.faces()]
+  if (arcFs.length !== 2) return null
+  const fPlane = arcFs.find((f) => f.geomType === 'plane')
+  const fCyl = arcFs.find((f) => f.geomType === 'cylinder')
+  if (!fPlane || !fCyl) return null
+
+  const center = eArc.arcCenter
+  const rEdge = eArc.radius
+  if (!(rEdge > 1e-4)) return null
+
+  const eAxis = eArc.normal.normalized()
+  const near = 1e-5 * Math.max(rEdge, 1)
+  for (const f of arcFs) {
+    const placement = f._surfaceInfo().placement
+    if (!(Math.abs(new Vector(placement.z_dir).normalized().dot(eAxis)) > 1 - 1e-5)) return null
+    if (f.geomType === 'cylinder') {
+      const off = new Vector(placement.origin).sub(center)
+      if (off.sub(eAxis.mul(off.dot(eAxis))).length > near) return null
+    }
+  }
+
+  const c0 = eArc.pointAt(0)
+  const ax = fPlane.normalAt(c0).normalized()
+  const nCyl = fCyl.normalAt(c0).normalized()
+  const q0 = c0.sub(center)
+  const rad0 = q0.sub(ax.mul(q0.dot(ax))).normalized()
+  if (nCyl.dot(rad0) < 0.99) return null // must be outer boss cylinder, not a hole
+
+  const planeId = fPlane._identity()
+  const arcStart = eArc.start
+  const arcEnd = eArc.end
+
+  // Locate two distinct unclaimed straight convex edges on `fPlane` meeting `arcStart` and `arcEnd`.
+  const findStraightAt = (pt: Vector, excludeIdx: number): { idx: number; dir: Vector; sideNormal: Vector } | null => {
+    for (let i = 0; i < sel.length; i++) {
+      if (i === arcIdx || i === excludeIdx || claimed.has(i)) continue
+      if (Math.abs(radii[i] - radius) > 1e-5 * Math.max(1, radius)) continue
+      const g = sel[i]
+      if (!isStraightEdge(g) || g.convexity !== 'convex') continue
+      const gFs = [...g.faces()]
+      if (gFs.length !== 2) continue
+      const hasPlane = gFs.some((f) => f._identity() === planeId)
+      if (!hasPlane) continue
+      const fSide = gFs.find((f) => f._identity() !== planeId)
+      if (!fSide || !fSide.isPlanar) continue
+      const dS = g.start.distanceTo(pt)
+      const dE = g.end.distanceTo(pt)
+      if (dS > 0.05 && dE > 0.05) continue
+      const dir = (dS <= dE ? g.end.sub(g.start) : g.start.sub(g.end)).normalized()
+      const sideNormal = fSide.normalAt(g.pointAt(0.5)).normalized()
+      if (Math.abs(sideNormal.dot(ax)) > 1e-3) continue
+      return { idx: i, dir, sideNormal }
+    }
+    return null
+  }
+
+  const m1 = findStraightAt(arcStart, -1)
+  if (!m1) return null
+  const m2 = findStraightAt(arcEnd, m1.idx)
+  if (!m2) return null
+
+  // Both straight tab edges must run parallel outward away from the cylinder in the same direction.
+  if (m1.dir.dot(m2.dir) < 0.99) return null
+  const uHat = m1.dir.add(m2.dir).normalized()
+  const vHat = ax.cross(uHat).normalized()
+  // The exposed cylinder arc midpoint should lie behind the tab (on the -uHat side)
+  if (eArc.pointAt(0.5).sub(center).dot(uHat) >= 0) return null
+
+  const v1 = arcStart.sub(center).dot(vHat)
+  const v2 = arcEnd.sub(center).dot(vHat)
+  const vPos = Math.max(v1, v2)
+  const vNeg = Math.min(v1, v2)
+  const tabWidth = vPos - vNeg
+  if (!(tabWidth > 0.5 && tabWidth < 2 * rEdge - 0.1)) return null
+  const hTab = tabWidth * 0.5
+  const vMid = (vPos + vNeg) * 0.5
+  // Only needed once the straight tab cutters reach the tab centerline (r >= hTab), where
+  // individual straight cutters cross into the opposite half of the cylinder dome and leave
+  // petal slits / radial cliff walls. Below hTab, standard per-edge cutters keep a clean flat bridge.
+  if (radius < hTab - 1e-3) return null
+
+  // Verify the two side walls face outward along +vHat and -vHat respectively
+  const nPos = v1 >= v2 ? m1.sideNormal : m2.sideNormal
+  const nNeg = v1 >= v2 ? m2.sideNormal : m1.sideNormal
+  if (nPos.dot(vHat) < 0.99 || nNeg.dot(vHat) > -0.99) return null
+
+  // Safety check: confirm every vertex of `part` stays below `fPlane` and within the
+  // (cylinder R_cyl) ∪ (tab strip u >= 0, v in [vNeg, vPos]) footprint so intersecting the
+  // envelope can never clip off an unrelated boss or side flange elsewhere on the solid.
+  let wMin = 0
+  let uMax = rEdge
+  for (const vtx of part.vertices()) {
+    const rel = new Vector(vtx.x, vtx.y, vtx.z).sub(center)
+    const u = rel.dot(uHat)
+    const v = rel.dot(vHat)
+    const w = rel.dot(ax)
+    if (w > 0.1) return null
+    if (w < wMin) wMin = w
+    if (u > uMax) uMax = u
+    const inCyl = u * u + v * v <= (rEdge + 0.5) * (rEdge + 0.5)
+    const inTab = u >= -0.5 && v >= vNeg - 0.5 && v <= vPos + 0.5
+    if (!inCyl && !inTab) return null
+  }
+
+  const isCustomProfile = (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
+  const isOverCenterBoss = radius >= rEdge - 1e-3
+  const k = Math.SQRT1_2
+  const zBot = Math.min(wMin - 10, -radius - 10)
+  const zBotTab = zBot - 1.0
+  const cylH = -zBot
+  const tabLen = Math.max(uMax + 10, rEdge + 10)
+  const compactPad = Math.min(Math.max(radius * 0.25, 0.25), 2.0)
+
+  const buildTabWire = (): Edge[] | null => {
+    if (!isCustomProfile) {
+      const wPeak = -radius + Math.sqrt(Math.max(0, radius * radius - (radius - hTab) * (radius - hTab)))
+      const thPeak = Math.acos(Math.max(-1, Math.min(1, (radius - hTab) / radius)))
+      const thMid = thPeak * 0.5
+      const yM = hTab - radius + radius * Math.cos(thMid)
+      const wM = -radius + radius * Math.sin(thMid)
+      return [
+        ThreePointArc([hTab, -radius, 0], [yM, wM, 0], [0, wPeak, 0]),
+        ThreePointArc([0, wPeak, 0], [-yM, wM, 0], [-hTab, -radius, 0]),
+        Line([-hTab, -radius, 0], [-hTab, zBotTab, 0]),
+        Line([-hTab, zBotTab, 0], [hTab, zBotTab, 0]),
+        Line([hTab, zBotTab, 0], [hTab, -radius, 0]),
+      ]
+    }
+    // Arched G2/G3/Custom tab: split the exact Bezier profile at x = 0 via De Casteljau bisection.
+    const fullPts = buildFilletBezierPoints([hTab, -radius, 0], [hTab - radius, 0, 0], [hTab, 0, 0], continuity, fullness)
+    const evalX = (t: number): number => {
+      let cur = fullPts.map((p) => p[0])
+      while (cur.length > 1) {
+        const next: number[] = []
+        for (let i = 0; i < cur.length - 1; i++) next.push(cur[i] + (cur[i + 1] - cur[i]) * t)
+        cur = next
+      }
+      return cur[0]
+    }
+    let loT = 0
+    let hiT = 1
+    for (let it = 0; it < 28; it++) {
+      const midT = (loT + hiT) * 0.5
+      if (evalX(midT) > 0) loT = midT
+      else hiT = midT
+    }
+    const rightPts = splitBezierFirstHalf(fullPts, (loT + hiT) * 0.5)
+    rightPts[rightPts.length - 1] = [0, rightPts[rightPts.length - 1][1], 0]
+    const leftPts = rightPts
+      .slice()
+      .reverse()
+      .map((p) => [-p[0], p[1], 0] as [number, number, number])
+    return [
+      Bezier(rightPts),
+      Bezier(leftPts),
+      Line([-hTab, -radius, 0], [-hTab, zBotTab, 0]),
+      Line([-hTab, zBotTab, 0], [hTab, zBotTab, 0]),
+      Line([hTab, zBotTab, 0], [hTab, -radius, 0]),
+    ]
+  }
+
+  const buildTabSolid = (uStart: number): Part | null => {
+    const tabEdges = buildTabWire()
+    if (!tabEdges) return null
+    const tabPlane = new Plane(center.add(uHat.mul(uStart)).add(vHat.mul(vMid)), vHat, uHat)
+    return ops
+      .makeSketchFromWires([ops.makeWireRaw(tabEdges)], Plane.XY)
+      .on(tabPlane)
+      .extrude(tabLen) as Part
+  }
+
+  const buildDirectCylDome = (seamAngleRad: number): Part => {
+    const rCenter = rEdge - radius
+    const rIn = isOverCenterBoss ? 0 : rCenter
+    const zEnd = isOverCenterBoss
+      ? -radius + Math.sqrt(Math.max(0, radius * radius - rCenter * rCenter))
+      : 0
+    const aStart: [number, number, number] = [rEdge, -radius, 0]
+    const aEnd: [number, number, number] = [rIn, zEnd, 0]
+    let aMid: [number, number, number]
+    if (isOverCenterBoss) {
+      const thetaEnd = Math.acos(Math.max(-1, Math.min(1, -rCenter / radius)))
+      const thetaMid = thetaEnd * 0.5
+      aMid = [rCenter + radius * Math.cos(thetaMid), -radius + radius * Math.sin(thetaMid), 0]
+    } else {
+      aMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+    }
+    const profileEdge = isOverCenterBoss
+      ? ThreePointArc(aStart, aMid, aEnd)
+      : buildFilletProfileCurve(aStart, aMid, aEnd, [rEdge, 0, 0], continuity, fullness)
+    const domeEdges: Edge[] = [
+      profileEdge,
+      ...(rIn > 1e-4 ? [Line(aEnd, [0, zEnd, 0])] : []),
+      Line([0, zEnd, 0], [0, zBot, 0]),
+      Line([0, zBot, 0], [rEdge, zBot, 0]),
+      Line([rEdge, zBot, 0], aStart),
+    ]
+    const backRadial = uHat
+      .mul(-Math.cos(seamAngleRad))
+      .add(vHat.mul(Math.sin(seamAngleRad)))
+      .normalized()
+    const revPlane = new Plane(center, backRadial, backRadial.cross(ax))
+    return ops
+      .makeSketchFromWires([ops.makeWireRaw(domeEdges)], Plane.XY)
+      .on(revPlane)
+      .revolve(new Axis(center, ax), 360) as Part
+  }
+
+  const buildCutCylDome = (): Part => {
+    const cylBasePlane = new Plane(center.add(ax.mul(zBot)), vHat, ax)
+    const cylWire = ops.makeWireRaw([
+      ThreePointArc([rEdge, 0, 0], [0, rEdge, 0], [-rEdge, 0, 0]),
+      ThreePointArc([-rEdge, 0, 0], [0, -rEdge, 0], [rEdge, 0, 0]),
+    ])
+    const cylBlank = ops.makeSketchFromWires([cylWire], Plane.XY).on(cylBasePlane).extrude(cylH) as Part
+
+    const rCenter = rEdge - radius
+    const rIn = isOverCenterBoss ? 1e-3 : rCenter
+    const zEnd = isOverCenterBoss
+      ? -radius + Math.sqrt(Math.max(0, radius * radius - (rIn - rCenter) * (rIn - rCenter)))
+      : 0
+    const rOut = rEdge + compactPad
+    const aStart: [number, number, number] = [rEdge, -radius, 0]
+    const aEnd: [number, number, number] = [rIn, zEnd, 0]
+    let aMid: [number, number, number]
+    if (isOverCenterBoss) {
+      const thetaEnd = Math.acos(Math.max(-1, Math.min(1, (rIn - rCenter) / radius)))
+      const thetaMid = thetaEnd * 0.5
+      aMid = [rCenter + radius * Math.cos(thetaMid), -radius + radius * Math.sin(thetaMid), 0]
+    } else {
+      aMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+    }
+    const profileEdge = isOverCenterBoss
+      ? ThreePointArc(aStart, aMid, aEnd)
+      : buildFilletProfileCurve(aStart, aMid, aEnd, [rEdge, 0, 0], continuity, fullness)
+    const cutWire = ops.makeWireRaw([
+      profileEdge,
+      Line(aEnd, [rIn, compactPad, 0]),
+      Line([rIn, compactPad, 0], [rOut, compactPad, 0]),
+      Line([rOut, compactPad, 0], [rOut, -radius, 0]),
+      Line([rOut, -radius, 0], aStart),
+    ])
+    const backRadial = uHat.neg()
+    const revPlane = new Plane(center, backRadial, backRadial.cross(ax))
+    const cylCutter360 = ops
+      .makeSketchFromWires([cutWire], Plane.XY)
+      .on(revPlane)
+      .revolve(new Axis(center, ax), 360) as Part
+    return cylBlank.cut(cylCutter360)
+  }
+
+  const tools: Array<() => Part | null> = [
+    // Primary: direct 360° revolve (zero Booleans for cylDome, fast and clean for Circ/G2/G3).
+    () => {
+      try {
+        const cylDome = buildDirectCylDome(0)
+        const tabSolid = buildTabSolid(0.5)
+        return tabSolid ? cylDome.fuse(tabSolid) : null
+      } catch (err) {
+        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+        return null
+      }
+    },
+    // Fallback 1: rotated back seam + offset tab start plane to clear tangent coincidences.
+    () => {
+      try {
+        const cylDome = buildDirectCylDome(0.35)
+        const tabSolid = buildTabSolid(Math.min(rEdge * 0.15, 2.5))
+        return tabSolid ? cylDome.fuse(tabSolid) : null
+      } catch (err) {
+        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+        return null
+      }
+    },
+    // Fallback 2: cylinder blank cut by 360° torus cutter.
+    () => {
+      try {
+        const cylDome = buildCutCylDome()
+        const tabSolid = buildTabSolid(0.5)
+        return tabSolid ? cylDome.fuse(tabSolid) : null
+      } catch (err) {
+        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+        return null
+      }
+    },
+  ]
+
+  const maxVol = Math.max(1e-7, (Math.PI * rEdge * rEdge + tabWidth * tabLen) * Math.min(radius, cylH) * 1.2)
+  return {
+    op: { mode: 'intersect', tools, maxVol },
+    indices: [arcIdx, m1.idx, m2.idx],
+  }
+}
+
 function buildCircularEdgeFillet(
   ops: ForgeOps,
   e: Edge,
   radius: number,
   sel: readonly Edge[],
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
 ): ForgeFilletOp | null {
   if (e.geomType !== 'circle') return null
   const fs = [...e.faces()]
@@ -1529,11 +2034,11 @@ function buildCircularEdgeFillet(
   const radialPerp = ax.cross(sweep.radialStart).normalized()
 
   // For a convex boss or concave hole, the rolling ball center moves toward the axis;
-  // allow exact equal-radius spherical corners (radius ≈ rEdge) on convex bosses by keeping
-  // the revolved profile 1e-3 off the axis, and reject strictly over-center radii.
-  const isSphericalCorner = kind === 'convex' && !isHole && radius >= rEdge - 1e-3 && radius <= rEdge + 1e-3
+  // allow equal-radius spherical corners AND over-center radii (radius > rEdge) on convex bosses
+  // by clipping the revolved profile cleanly at r = 1e-3 off the axis so it never self-intersects.
+  const isOverCenterBoss = kind === 'convex' && !isHole && radius >= rEdge - 1e-3
   const movesInward = (kind === 'convex' && !isHole) || (kind === 'concave' && isHole)
-  if (movesInward && !isSphericalCorner && radius >= rEdge - 1e-3) return null
+  if (movesInward && !isOverCenterBoss && radius >= rEdge - 1e-3) return null
 
   const k = Math.SQRT1_2
   const compactPad = Math.min(Math.max(radius * 0.25, 0.25), 2.0)
@@ -1572,15 +2077,21 @@ function buildCircularEdgeFillet(
             p2 = [rInner, pad, 0]
             p3 = [rInner, -radius, 0]
           } else if (kind === 'convex' && !isHole) {
-            // Boss top rim: solid is at r < rEdge, z < 0. Cut spandrel on r in [rEdge - R, rEdge + pad], z in [-R, +pad].
+            // Boss top rim: solid is at r < rEdge, z < 0. Cut spandrel on r in [rIn, rEdge + pad], z in [-R, +pad].
             const rCenter = rEdge - radius
-            const rIn = isSphericalCorner ? 1e-3 : rCenter
-            const zEnd = isSphericalCorner
+            const rIn = isOverCenterBoss ? 1e-3 : rCenter
+            const zEnd = isOverCenterBoss
               ? -radius + Math.sqrt(Math.max(0, radius * radius - (rIn - rCenter) * (rIn - rCenter)))
               : 0
             const rOut = rEdge + pad
             arcStart = [rEdge, -radius, 0]
-            arcMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+            if (isOverCenterBoss) {
+              const thetaEnd = Math.acos(Math.max(-1, Math.min(1, (rIn - rCenter) / radius)))
+              const thetaMid = thetaEnd * 0.5
+              arcMid = [rCenter + radius * Math.cos(thetaMid), -radius + radius * Math.sin(thetaMid), 0]
+            } else {
+              arcMid = [rEdge - radius * (1 - k), -radius * (1 - k), 0]
+            }
             arcEnd = [rIn, zEnd, 0]
             p1 = [rIn, pad, 0]
             p2 = [rOut, pad, 0]
@@ -1609,8 +2120,11 @@ function buildCircularEdgeFillet(
             p3 = [rOut, radius, 0]
           }
 
+          const profileEdge = isOverCenterBoss
+            ? ThreePointArc(arcStart, arcMid, arcEnd)
+            : buildFilletProfileCurve(arcStart, arcMid, arcEnd, [rEdge, 0, 0], continuity, fullness)
           const wire = ops.makeWireRaw([
-            ThreePointArc(arcStart, arcMid, arcEnd),
+            profileEdge,
             Line(arcEnd, p1),
             Line(p1, p2),
             Line(p2, p3),
@@ -1650,6 +2164,8 @@ function buildStraightEdgeFillet(
   edges: readonly Edge[],
   i: number,
   radius: number,
+  continuity: ForgeContinuity = null,
+  fullness = 1.0,
 ): ForgeFilletOp | null {
   const e = edges[i]
   const fs = [...e.faces()]
@@ -1673,6 +2189,17 @@ function buildStraightEdgeFillet(
       ) {
         return true
       }
+      if (
+        kind === 'convex' &&
+        fs.every((f) => f.isPlanar) &&
+        g.geomType === 'circle' &&
+        g.convexity === 'convex'
+      ) {
+        const gFaces = [...g.faces()]
+        const sharesPlane = gFaces.some((gf) => gf.isPlanar && fs.some((ef) => ef._f === gf._f))
+        const hasCyl = gFaces.some((gf) => gf.geomType === 'cylinder')
+        if (sharesPlane && hasCyl) return true
+      }
       return (
         kind === 'convex' &&
         fs.every((f) => f.isPlanar) &&
@@ -1686,9 +2213,10 @@ function buildStraightEdgeFillet(
 
   if (fs.every((f) => f.isPlanar)) {
     if (kind === 'convex') {
+      const isCustomProfile = (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
       return (
-        buildConvexCliffRollover(part, ops, e, fs, radius) ??
-        buildConvexPlanarFillet(part, ops, e, fs, radius, edges, i)
+        (isCustomProfile ? null : buildConvexCliffRollover(part, ops, e, fs, radius)) ??
+        buildConvexPlanarFillet(part, ops, e, fs, radius, edges, i, continuity, fullness)
       )
     }
     return buildConcavePlanarFillet(part, ops, e, fs, radius, edges)
@@ -1710,6 +2238,10 @@ function buildStraightEdgeFillet(
 let _inOverflowingChain = false
 let _forgePreviewMode = false
 let _lastOpUsedForge = false
+/** Per-drag hint: once native SMLib fails and Forge succeeds at `minRadius` on `brepId` during
+ * live drag preview, subsequent drag frames at `r >= minRadius` jump straight to Forge without
+ * wasting 150-300ms on a doomed native SMLib attempt. Cleared on mouse-up (`setForgePreviewMode(false)`). */
+let _forgePreviewZone: { brepId: number; selKey: string; minRadius: number } | null = null
 
 /**
  * Enable fast live-drag preview mode for Kernos Forge + Part.fillet/chamfer:
@@ -1718,10 +2250,34 @@ let _lastOpUsedForge = false
  */
 export function setForgePreviewMode(enabled: boolean): void {
   _forgePreviewMode = enabled
+  if (!enabled) _forgePreviewZone = null
 }
 
 export function isForgePreviewMode(): boolean {
   return _forgePreviewMode
+}
+
+export function shouldSkipNativeInForgePreview(brepId: number, selKey: string, maxRadius: number): boolean {
+  return (
+    _forgePreviewMode &&
+    _forgePreviewZone !== null &&
+    _forgePreviewZone.brepId === brepId &&
+    _forgePreviewZone.selKey === selKey &&
+    maxRadius >= _forgePreviewZone.minRadius - 1e-4
+  )
+}
+
+export function noteForgePreviewFallback(brepId: number, selKey: string, maxRadius: number): void {
+  if (!_forgePreviewMode) return
+  if (
+    _forgePreviewZone === null ||
+    _forgePreviewZone.brepId !== brepId ||
+    _forgePreviewZone.selKey !== selKey
+  ) {
+    _forgePreviewZone = { brepId, selKey, minRadius: maxRadius }
+  } else if (maxRadius < _forgePreviewZone.minRadius) {
+    _forgePreviewZone.minRadius = maxRadius
+  }
 }
 
 export function resetForgeUsed(): void {
@@ -2347,30 +2903,42 @@ export function applyForgeFillets(
   sel: readonly Edge[],
   radii: readonly number[],
   fullness: number,
+  continuity: ForgeContinuity = null,
 ): Part | null {
   if (_inOverflowingChain) return null
+  const isCustomProfile = (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
   const forgeOps: ForgeFilletOp[] = []
   const claimed = new Set<number>()
-  for (let i = 0; i < sel.length; i++) {
-    if (claimed.has(i)) continue
-    for (let j = i + 1; j < sel.length; j++) {
-      if (claimed.has(j)) continue
-      if (Math.abs(radii[i] - radii[j]) > 1e-6 * Math.max(1, radii[i])) continue
-      const pairOp = buildFaceConsumingPairFillet(part, ops, sel, i, j, radii[i])
-      if (pairOp !== null) {
-        forgeOps.push(pairOp)
-        claimed.add(i)
-        claimed.add(j)
-        break
+  if (!isCustomProfile) {
+    for (let i = 0; i < sel.length; i++) {
+      if (claimed.has(i)) continue
+      for (let j = i + 1; j < sel.length; j++) {
+        if (claimed.has(j)) continue
+        if (Math.abs(radii[i] - radii[j]) > 1e-6 * Math.max(1, radii[i])) continue
+        const pairOp = buildFaceConsumingPairFillet(part, ops, sel, i, j, radii[i])
+        if (pairOp !== null) {
+          forgeOps.push(pairOp)
+          claimed.add(i)
+          claimed.add(j)
+          break
+        }
       }
     }
   }
   for (let i = 0; i < sel.length; i++) {
     if (claimed.has(i)) continue
+    const cylTab = buildCylinderTabEnvelopeFillet(part, ops, sel, radii, claimed, i, continuity, fullness)
+    if (cylTab !== null) {
+      forgeOps.push(cylTab.op)
+      for (const idx of cylTab.indices) claimed.add(idx)
+    }
+  }
+  for (let i = 0; i < sel.length; i++) {
+    if (claimed.has(i)) continue
     const built =
-      buildStraightEdgeFillet(part, ops, sel, i, radii[i]) ??
-      buildPlaneExtrudedCurveFillet(part, ops, sel[i], radii[i]) ??
-      buildCircularEdgeFillet(ops, sel[i], radii[i], sel)
+      buildStraightEdgeFillet(part, ops, sel, i, radii[i], continuity, fullness) ??
+      (isCustomProfile ? null : buildPlaneExtrudedCurveFillet(part, ops, sel[i], radii[i])) ??
+      buildCircularEdgeFillet(ops, sel[i], radii[i], sel, continuity, fullness)
     if (built !== null) {
       forgeOps.push(built)
       claimed.add(i)
@@ -2528,27 +3096,40 @@ export function applyForgeFillets(
   }
 
   let inputStrict = _forgePreviewMode ? false : cur.isValid({ strict: true })
+  const propAcc = _forgePreviewMode ? 1e-2 : 1e-6
+  let curVol = Number(cur._props(propAcc).volume)
+  let curSolids = [...cur.solids()].length
   for (const op of forgeOps) {
-    const before = Number(cur._props(1e-6).volume)
-    const beforeSolids = [...cur.solids()].length
+    const before = curVol
+    const beforeSolids = curSolids
     let after: Part | null = null
+    let afterVolAccepted = before
     let afterStrict = false
     let fallbackValid: Part | null = null
-    const candidateTools = _forgePreviewMode ? op.tools.slice(0, 1) : op.tools
-    for (const makeTool of candidateTools) {
+    let fallbackVol = before
+    // In preview mode `inputStrict` is false so the loop breaks immediately on the first valid tool;
+    // keep fallback candidates available when op.tools[0] fails instead of aborting the preview.
+    for (const makeTool of op.tools) {
       const tool = makeTool()
       if (!tool) continue
       try {
-        const candidate = op.mode === 'cut' ? cur.cut(tool) : cur.fuse(tool)
-        if (op.mode === 'cut' && [...candidate.faces()].length === 0) break
+        const candidate =
+          op.mode === 'cut'
+            ? cur.cut(tool)
+            : op.mode === 'intersect'
+              ? cur.intersect(tool)
+              : cur.fuse(tool)
+        const isRemoving = op.mode === 'cut' || op.mode === 'intersect'
+        if (isRemoving && [...candidate.faces()].length === 0) break
         if (!candidate.isValid()) continue
         if ([...candidate.solids()].length !== beforeSolids) continue
-        const afterVol = Number(candidate._props(1e-6).volume)
-        if (op.mode === 'cut' && !(afterVol > 1e-4)) continue
-        const delta = op.mode === 'cut' ? before - afterVol : afterVol - before
+        const afterVol = Number(candidate._props(propAcc).volume)
+        if (isRemoving && !(afterVol > 1e-4)) continue
+        const delta = isRemoving ? before - afterVol : afterVol - before
         if (delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before) {
           if (!inputStrict) {
             after = candidate
+            afterVolAccepted = afterVol
             afterStrict = false
             break
           }
@@ -2562,13 +3143,17 @@ export function applyForgeFillets(
             !isStrict && problems.every((p) => /bInsideOut bit values don't match/i.test(p.message))
           if (isStrict || isBenignOnly) {
             after = candidate
+            afterVolAccepted = afterVol
             afterStrict = isStrict
             break
           }
           // Never accept a fallback solid with inverted/zero-area face loops.
           if (fallbackValid === null) {
             const hasBadLoop = problems.some((p) => /bad orientation|zero area/i.test(p.message))
-            if (!hasBadLoop) fallbackValid = candidate
+            if (!hasBadLoop) {
+              fallbackValid = candidate
+              fallbackVol = afterVol
+            }
           }
         }
       } catch (err) {
@@ -2577,6 +3162,7 @@ export function applyForgeFillets(
     }
     if (after === null && fallbackValid !== null) {
       after = fallbackValid
+      afterVolAccepted = fallbackVol
       afterStrict = false
     }
     if (after === null && op.mode === 'fuse' && op.rawFuseClip) {
@@ -2589,11 +3175,12 @@ export function applyForgeFillets(
           if (!candidate) continue
           if (!candidate.isValid()) continue
           if ([...candidate.solids()].length !== beforeSolids) continue
-          const afterVol = Number(candidate._props(1e-6).volume)
+          const afterVol = Number(candidate._props(propAcc).volume)
           const delta = afterVol - before
           if (delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before) {
             if (!inputStrict) {
               after = candidate
+              afterVolAccepted = afterVol
               afterStrict = false
               break
             }
@@ -2603,12 +3190,16 @@ export function applyForgeFillets(
               !isStrict && problems.every((p) => /bInsideOut bit values don't match/i.test(p.message))
             if (isStrict || isBenignOnly) {
               after = candidate
+              afterVolAccepted = afterVol
               afterStrict = isStrict
               break
             }
             if (fallbackValid === null) {
               const hasBadLoop = problems.some((p) => /bad orientation|zero area/i.test(p.message))
-              if (!hasBadLoop) fallbackValid = candidate
+              if (!hasBadLoop) {
+                fallbackValid = candidate
+                fallbackVol = afterVol
+              }
             }
           }
         } catch (err) {
@@ -2617,11 +3208,14 @@ export function applyForgeFillets(
       }
       if (after === null && fallbackValid !== null) {
         after = fallbackValid
+        afterVolAccepted = fallbackVol
         afterStrict = false
       }
     }
     if (after === null) return null
     cur = after
+    curVol = afterVolAccepted
+    curSolids = beforeSolids
     inputStrict = afterStrict
   }
   markForgeUsed()

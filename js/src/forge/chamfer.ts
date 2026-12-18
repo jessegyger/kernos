@@ -492,8 +492,9 @@ export function applyForgeChamfers(
     let after: Part | null = null
     let afterStrict = false
     let fallbackValid: Part | null = null
-    const candidateTools = previewFast ? op.tools.slice(0, 1) : op.tools
-    for (const makeTool of candidateTools) {
+    // In preview mode `inputStrict` is false so the loop breaks immediately on the first valid tool;
+    // keep fallback candidates available when op.tools[0] fails instead of aborting the preview.
+    for (const makeTool of op.tools) {
       const tool = makeTool()
       if (!tool) continue
       try {
