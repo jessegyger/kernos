@@ -1724,7 +1724,16 @@ function buildCylinderTabEnvelopeFillet(
   const arcStart = eArc.start
   const arcEnd = eArc.end
 
-  // Locate two distinct unclaimed straight convex edges on `fPlane` meeting `arcStart` and `arcEnd`.
+  // Locate two distinct unclaimed straight convex edges on `fPlane` (or any coplanar planar cap
+  // face, e.g. imported STEP solids whose cap was split into coplanar faces) meeting
+  // `arcStart` and `arcEnd`.
+  const isCoplanarCap = (f: Face, pt: Vector): boolean => {
+    if (f._identity() === planeId) return true
+    if (!f.isPlanar) return false
+    const fn = f.normalAt(pt).normalized()
+    if (fn.dot(ax) < 0.9999) return false
+    return Math.abs(pt.sub(center).dot(ax)) < 0.05
+  }
   const findStraightAt = (pt: Vector, excludeIdx: number): { idx: number; dir: Vector; sideNormal: Vector } | null => {
     for (let i = 0; i < sel.length; i++) {
       if (i === arcIdx || i === excludeIdx || claimed.has(i)) continue
@@ -1733,15 +1742,16 @@ function buildCylinderTabEnvelopeFillet(
       if (!isStraightEdge(g) || g.convexity !== 'convex') continue
       const gFs = [...g.faces()]
       if (gFs.length !== 2) continue
-      const hasPlane = gFs.some((f) => f._identity() === planeId)
-      if (!hasPlane) continue
-      const fSide = gFs.find((f) => f._identity() !== planeId)
+      const mid = g.pointAt(0.5)
+      const capFace = gFs.find((f) => isCoplanarCap(f, mid))
+      if (!capFace) continue
+      const fSide = gFs.find((f) => f !== capFace)
       if (!fSide || !fSide.isPlanar) continue
       const dS = g.start.distanceTo(pt)
       const dE = g.end.distanceTo(pt)
       if (dS > 0.05 && dE > 0.05) continue
       const dir = (dS <= dE ? g.end.sub(g.start) : g.start.sub(g.end)).normalized()
-      const sideNormal = fSide.normalAt(g.pointAt(0.5)).normalized()
+      const sideNormal = fSide.normalAt(mid).normalized()
       if (Math.abs(sideNormal.dot(ax)) > 1e-3) continue
       return { idx: i, dir, sideNormal }
     }
@@ -1768,10 +1778,12 @@ function buildCylinderTabEnvelopeFillet(
   if (!(tabWidth > 0.5 && tabWidth < 2 * rEdge - 0.1)) return null
   const hTab = tabWidth * 0.5
   const vMid = (vPos + vNeg) * 0.5
-  // Only needed once the straight tab cutters reach the tab centerline (r >= hTab), where
-  // individual straight cutters cross into the opposite half of the cylinder dome and leave
-  // petal slits / radial cliff walls. Below hTab, standard per-edge cutters keep a clean flat bridge.
-  if (radius < hTab - 1e-3) return null
+  const rFlat = Math.max(0, rEdge - radius)
+  // Below (rEdge - hTab + 2.5), the cylinder's flat top plateau (R_cyl - r) is near or wider
+  // than hTab, so standard per-edge cutters have no overlap slit and avoid coplanar-plateau
+  // tangency in cylDome.fuse(tabSolid). Above that threshold, the unified envelope handles both
+  // flat-bridge (r < hTab) and full-dome (r >= hTab) radii seamlessly with zero slits.
+  if (rFlat > hTab - 2.5) return null
 
   // Verify the two side walls face outward along +vHat and -vHat respectively
   const nPos = v1 >= v2 ? m1.sideNormal : m2.sideNormal
@@ -1806,6 +1818,21 @@ function buildCylinderTabEnvelopeFillet(
   const compactPad = Math.min(Math.max(radius * 0.25, 0.25), 2.0)
 
   const buildTabWire = (): Edge[] | null => {
+    if (radius < hTab - 1e-3) {
+      // Flat-topped filleted tab cross-section: keeps an exact continuous flat bridge across
+      // [-xFlat, +xFlat] while blending smoothly into the 360° cylinder torus with zero slits.
+      const xFlat = hTab - radius
+      const rightMid: [number, number, number] = [hTab - radius * (1 - k), -radius * (1 - k), 0]
+      const leftMid: [number, number, number] = [-(hTab - radius * (1 - k)), -radius * (1 - k), 0]
+      return [
+        buildFilletProfileCurve([hTab, -radius, 0], rightMid, [xFlat, 0, 0], [hTab, 0, 0], continuity, fullness),
+        Line([xFlat, 0, 0], [-xFlat, 0, 0]),
+        buildFilletProfileCurve([-xFlat, 0, 0], leftMid, [-hTab, -radius, 0], [-hTab, 0, 0], continuity, fullness),
+        Line([-hTab, -radius, 0], [-hTab, zBotTab, 0]),
+        Line([-hTab, zBotTab, 0], [hTab, zBotTab, 0]),
+        Line([hTab, zBotTab, 0], [hTab, -radius, 0]),
+      ]
+    }
     if (!isCustomProfile) {
       const wPeak = -radius + Math.sqrt(Math.max(0, radius * radius - (radius - hTab) * (radius - hTab)))
       const thPeak = Math.acos(Math.max(-1, Math.min(1, (radius - hTab) / radius)))
@@ -1943,7 +1970,7 @@ function buildCylinderTabEnvelopeFillet(
     return cylBlank.cut(cylCutter360)
   }
 
-  const tools: Array<() => Part | null> = [
+  const rawTools: Array<() => Part | null> = [
     // Primary: direct 360° revolve (zero Booleans for cylDome, fast and clean for Circ/G2/G3).
     () => {
       try {
@@ -1978,6 +2005,21 @@ function buildCylinderTabEnvelopeFillet(
       }
     },
   ]
+
+  // Verify at least one envelope builds cleanly before claiming these 3 edges; if fuse() fails
+  // at a knife-edge transition radius, return null so per-edge Forge cutters handle it cleanly.
+  let firstEnv: Part | null = null
+  let firstIdx = -1
+  for (let ti = 0; ti < rawTools.length; ti++) {
+    const env = rawTools[ti]()
+    if (env && env.isValid()) {
+      firstEnv = env
+      firstIdx = ti
+      break
+    }
+  }
+  if (!firstEnv) return null
+  const tools: Array<() => Part | null> = [() => firstEnv, ...rawTools.slice(firstIdx + 1)]
 
   const maxVol = Math.max(1e-7, (Math.PI * rEdge * rEdge + tabWidth * tabLen) * Math.min(radius, cylH) * 1.2)
   return {
@@ -2236,6 +2278,202 @@ function buildStraightEdgeFillet(
  * ledge wall trims the pad and fillet overhang flush (never cutting any boss face).
  */
 let _inOverflowingChain = false
+let _inMixedTwoPass = false
+
+/**
+ * When a selection includes a 3-way mixed corner where selected concave edge(s) and
+ * selected convex edge(s) meet at a shared vertex (e.g. a pocket's vertical concave corner
+ * meeting two convex rim edges, or a cylinder+tab vertical concave junction meeting the rim),
+ * applying independent per-edge Forge cutters chops a jagged staircase through the corner.
+ * Instead, sequence the fillet in two clean passes:
+ *   Pass 1: fillet the concave corner edges first (turning the sharp inside crease into a
+ *           smooth tangent fillet face with a curved bridge edge on the cap).
+ *   Pass 2: re-locate the surviving convex edges plus the new smooth bridge edge(s) on the
+ *           cap and fillet them together as a smooth tangent chain.
+ */
+function applyMixedCornerTwoPassFillet(
+  part: Part,
+  sel: readonly Edge[],
+  radii: readonly number[],
+  continuity: ForgeContinuity,
+  fullness: number,
+): { attempted: boolean; result: Part | null } {
+  if (_inMixedTwoPass || sel.length < 2) return { attempted: false, result: null }
+
+  const concaveIdx = new Set<number>()
+  const mixedVerts: Vector[] = []
+  for (let i = 0; i < sel.length; i++) {
+    if (sel[i].convexity !== 'concave') continue
+    const ei = sel[i]
+    for (let j = 0; j < sel.length; j++) {
+      if (i === j || sel[j].convexity !== 'convex') continue
+      const ej = sel[j]
+      for (const pi of [ei.start, ei.end]) {
+        for (const pj of [ej.start, ej.end]) {
+          if (pi.distanceTo(pj) < 0.05) {
+            concaveIdx.add(i)
+            mixedVerts.push(pi)
+          }
+        }
+      }
+    }
+  }
+  if (concaveIdx.size === 0 || concaveIdx.size === sel.length) {
+    return { attempted: false, result: null }
+  }
+
+  const pass1Indices: number[] = []
+  const pass2OrigIndices: number[] = []
+  for (let i = 0; i < sel.length; i++) {
+    if (concaveIdx.has(i)) pass1Indices.push(i)
+    else pass2OrigIndices.push(i)
+  }
+  if (pass1Indices.length === 0 || pass2OrigIndices.length === 0) {
+    return { attempted: false, result: null }
+  }
+
+  interface Pass2Spec {
+    radius: number
+    convexity: string
+    isLine: boolean
+    p0: Vector
+    p1: Vector
+    dir: Vector | null
+    minProj: number
+    maxProj: number
+    isCircle: boolean
+    arcCenter: Vector | null
+    arcAxis: Vector | null
+    arcRadius: number
+    samples: Vector[]
+  }
+  const pass2Specs: Pass2Spec[] = pass2OrigIndices.map((idx) => {
+    const e = sel[idx]
+    const isLine = isStraightEdge(e)
+    const p0 = e.start
+    const p1 = e.end
+    const chord = p1.sub(p0)
+    const dir = isLine && chord.length > 1e-6 ? chord.normalized() : null
+    const proj0 = dir ? p0.dot(dir) : 0
+    const proj1 = dir ? p1.dot(dir) : 0
+    const isCircle = !isLine && e.geomType === 'circle'
+    return {
+      radius: radii[idx],
+      convexity: e.convexity,
+      isLine,
+      p0,
+      p1,
+      dir,
+      minProj: Math.min(proj0, proj1),
+      maxProj: Math.max(proj0, proj1),
+      isCircle,
+      arcCenter: isCircle ? e.arcCenter : null,
+      arcAxis: isCircle ? e.normal.normalized() : null,
+      arcRadius: isCircle ? e.radius : 0,
+      samples: [e.pointAt(0.2), e.pointAt(0.5), e.pointAt(0.8)],
+    }
+  })
+
+  const maxConcaveR = Math.max(...pass1Indices.map((i) => radii[i]))
+  const baseOpts: Record<string, unknown> = { propagate: false, fullness }
+  if (continuity !== null) baseOpts.continuity = continuity
+
+  _inMixedTwoPass = true
+  try {
+    const p1Edges = pass1Indices.map((i) => sel[i])
+    const p1Radii = pass1Indices.map((i) => radii[i])
+    const afterConcave = part.fillet(p1Edges, p1Radii, baseOpts as never)
+    if (!afterConcave.isValid()) return { attempted: true, result: null }
+
+    const candEdges = [...afterConcave.edges()]
+    const matchedIdx = new Set<number>()
+    const pass2Edges: Edge[] = []
+    const pass2Radii: number[] = []
+
+    for (const spec of pass2Specs) {
+      for (let c = 0; c < candEdges.length; c++) {
+        if (matchedIdx.has(c)) continue
+        const cand = candEdges[c]
+        if (cand.convexity !== spec.convexity) continue
+        let hit = false
+        if (spec.isLine && spec.dir) {
+          if (isStraightEdge(cand)) {
+            const cChord = cand.end.sub(cand.start)
+            if (cChord.length > 1e-4) {
+              const cDir = cChord.normalized()
+              if (Math.abs(cDir.dot(spec.dir)) > 0.998) {
+                const mid = cand.pointAt(0.5)
+                const rel = mid.sub(spec.p0)
+                const along = rel.dot(spec.dir)
+                const perp = rel.sub(spec.dir.mul(along)).length
+                if (perp < 0.08) {
+                  const cp0 = cand.start.dot(spec.dir)
+                  const cp1 = cand.end.dot(spec.dir)
+                  const ov = Math.min(spec.maxProj, Math.max(cp0, cp1)) - Math.max(spec.minProj, Math.min(cp0, cp1))
+                  if (ov > 1e-3) hit = true
+                }
+              }
+            }
+          }
+        } else if (spec.isCircle && spec.arcCenter && spec.arcAxis) {
+          if (
+            cand.geomType === 'circle' &&
+            Math.abs(cand.radius - spec.arcRadius) < 0.08 &&
+            cand.arcCenter.distanceTo(spec.arcCenter) < 0.08 &&
+            Math.abs(cand.normal.normalized().dot(spec.arcAxis)) > 0.998
+          ) {
+            hit = true
+          }
+        } else {
+          const cMid = cand.pointAt(0.5)
+          if (spec.samples.some((sp) => cMid.distanceTo(sp) < 0.15)) hit = true
+        }
+        if (hit) {
+          matchedIdx.add(c)
+          pass2Edges.push(cand)
+          pass2Radii.push(spec.radius)
+        }
+      }
+    }
+    if (pass2Edges.length === 0) return { attempted: true, result: null }
+
+    // Include new smooth curved bridge edges created on the cap by Pass 1 connecting two matched pass2 edges.
+    const matchedCount = pass2Edges.length
+    const nearMixedVert = (p: Vector) => mixedVerts.some((mv) => p.distanceTo(mv) <= maxConcaveR * 2.5 + 1.0)
+    const findTouchedRadii = (pt: Vector): number[] => {
+      const found: number[] = []
+      for (let k = 0; k < matchedCount; k++) {
+        const me = pass2Edges[k]
+        if (me.start.distanceTo(pt) < 0.08 || me.end.distanceTo(pt) < 0.08) {
+          found.push(pass2Radii[k])
+        }
+      }
+      return found
+    }
+    for (let c = 0; c < candEdges.length; c++) {
+      if (matchedIdx.has(c)) continue
+      const cand = candEdges[c]
+      if (cand.convexity !== 'convex') continue
+      if (!nearMixedVert(cand.pointAt(0.5))) continue
+      const rStart = findTouchedRadii(cand.start)
+      const rEnd = findTouchedRadii(cand.end)
+      if (rStart.length > 0 && rEnd.length > 0) {
+        matchedIdx.add(c)
+        pass2Edges.push(cand)
+        pass2Radii.push((rStart[0] + rEnd[0]) * 0.5)
+      }
+    }
+
+    const finalSolid = afterConcave.fillet(pass2Edges, pass2Radii, baseOpts as never)
+    if (!finalSolid.isValid()) return { attempted: true, result: null }
+    if ([...finalSolid.solids()].length !== [...part.solids()].length) return { attempted: true, result: null }
+    return { attempted: true, result: finalSolid }
+  } catch {
+    return { attempted: true, result: null }
+  } finally {
+    _inMixedTwoPass = false
+  }
+}
 let _forgePreviewMode = false
 let _lastOpUsedForge = false
 /** Per-drag hint: once native SMLib fails and Forge succeeds at `minRadius` on `brepId` during
@@ -2906,6 +3144,13 @@ export function applyForgeFillets(
   continuity: ForgeContinuity = null,
 ): Part | null {
   if (_inOverflowingChain) return null
+  // Mixed convex+concave 3-way corners cannot be built with independent per-edge Forge cutters
+  // (they chop a staircase across the corner). Sequence concave corner edges first, then roll
+  // the convex rim + newly created smooth bridge arc in Pass 2.
+  const mixedTwoPass = applyMixedCornerTwoPassFillet(part, sel, radii, continuity, fullness)
+  if (mixedTwoPass.attempted) {
+    return mixedTwoPass.result
+  }
   const isCustomProfile = (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
   const forgeOps: ForgeFilletOp[] = []
   const claimed = new Set<number>()
