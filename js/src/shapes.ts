@@ -6608,19 +6608,25 @@ export class Part extends _Body {
         fullness,
         cont === 2 ? 'G2' : cont === 3 ? 'G3' : cont === 1 ? 'G1' : null,
       )
-      if (res !== null) noteForgePreviewFallback(forgeBrepId, forgeSelKey, maxSelRadius)
+      // Only cache the monotonic Forge zone for Circular fillets (G2/G3 corner solvers are
+      // non-monotonic and can succeed natively at a larger radius after failing at a smaller one).
+      if (res !== null && cont === null) noteForgePreviewFallback(forgeBrepId, forgeSelKey, maxSelRadius)
       return res
     }
-    // Fast pre-check: if this drag session already entered the Forge zone at a smaller radius,
-    // or if `_checkRoundSizes` already detected an edge-to-edge overlap / circular hole overflow,
-    // jump straight to Forge without burning 150-300ms on a doomed native SMLib attempt.
+    // Fast pre-check: if this (part, selection) already entered the Forge zone at a smaller radius,
+    // or if an open convex circular arc has r > arc.radius (over-center corner that native SMLib
+    // always rejects), or if `_checkRoundSizes` detected an edge-to-edge overlap / circular hole
+    // overflow, jump straight to Forge without burning 150-500ms on a doomed native SMLib attempt.
+    const hasOverCenterOpenArc = sel.some(
+      (e, i) => e.geomType === 'circle' && !e.isClosed && e.convexity === 'convex' && radii[i] > e.radius + 1e-3,
+    )
     if (
       shouldSkipNativeInForgePreview(forgeBrepId, forgeSelKey, maxSelRadius) ||
-      (cont === null &&
-        !varies &&
+      (!varies &&
         !setBack &&
         !mitre &&
-        (roundCheck.overlapError !== null || _willCircularHoleOverflowPlanarFace(sel, radii)))
+        (hasOverCenterOpenArc ||
+          (cont === null && (roundCheck.overlapError !== null || _willCircularHoleOverflowPlanarFace(sel, radii)))))
     ) {
       const rolledFirst = tryForge()
       if (rolledFirst !== null) return rolledFirst

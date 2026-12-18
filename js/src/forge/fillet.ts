@@ -2008,11 +2008,14 @@ function buildCylinderTabEnvelopeFillet(
 
   // Verify at least one envelope builds cleanly before claiming these 3 edges; if fuse() fails
   // at a knife-edge transition radius, return null so per-edge Forge cutters handle it cleanly.
+  // Use `_shapeProblem() === null` (0.02ms) instead of `env.isValid()` (~20ms volume+gap pass)
+  // because `cylDome.fuse(tabSolid)` already verified manifold soundness in `_booleanProblem`.
   let firstEnv: Part | null = null
   let firstIdx = -1
   for (let ti = 0; ti < rawTools.length; ti++) {
     const env = rawTools[ti]()
-    if (env && env.isValid()) {
+    const shapeProb = env ? (env as unknown as { _shapeProblem?: () => string | null })._shapeProblem?.() : 'null'
+    if (env && shapeProb === null) {
       firstEnv = env
       firstIdx = ti
       break
@@ -2464,7 +2467,23 @@ function applyMixedCornerTwoPassFillet(
       }
     }
 
-    const finalSolid = afterConcave.fillet(pass2Edges, pass2Radii, baseOpts as never)
+    let finalSolid = afterConcave.fillet(pass2Edges, pass2Radii, baseOpts as never)
+    // SMLib's G3 corner solver sporadically fails at fullness=1.0 and drops to a high-face
+    // Forge fallback whereas fullness=0.9 solves the exact native G3 corner cleanly.
+    if (
+      continuity === 'G3' &&
+      Math.abs(fullness - 1.0) < 1e-6 &&
+      finalSolid.faces().length > afterConcave.faces().length + pass2Edges.length + 2
+    ) {
+      try {
+        const softer = afterConcave.fillet(pass2Edges, pass2Radii, { ...baseOpts, fullness: 0.9 } as never)
+        if (softer.isValid() && softer.faces().length < finalSolid.faces().length) {
+          finalSolid = softer
+        }
+      } catch {
+        // Keep finalSolid if softer fullness also fails.
+      }
+    }
     if (!finalSolid.isValid()) return { attempted: true, result: null }
     if ([...finalSolid.solids()].length !== [...part.solids()].length) return { attempted: true, result: null }
     return { attempted: true, result: finalSolid }
@@ -2476,10 +2495,30 @@ function applyMixedCornerTwoPassFillet(
 }
 let _forgePreviewMode = false
 let _lastOpUsedForge = false
-/** Per-drag hint: once native SMLib fails and Forge succeeds at `minRadius` on `brepId` during
- * live drag preview, subsequent drag frames at `r >= minRadius` jump straight to Forge without
- * wasting 150-300ms on a doomed native SMLib attempt. Cleared on mouse-up (`setForgePreviewMode(false)`). */
-let _forgePreviewZone: { brepId: number; selKey: string; minRadius: number } | null = null
+/** Persistent per-(brepId, selKey) Forge zone cache (small bounded LRU): once native SMLib
+ * fails and Forge succeeds at `minRadius` on an immutable B-Rep Part, subsequent drag frames
+ * AND the final Commit/Apply at `r >= minRadius` jump straight to Forge without burning
+ * 150-500ms on a doomed native SMLib attempt. Keyed by unique immutable `_h.id` so it can
+ * never go stale across geometry edits. */
+const _forgeZoneCache = new Map<string, number>()
+const _MAX_FORGE_ZONE_ENTRIES = 24
+/** Cached coarse/fine input volumes by immutable B-Rep id so repeated preview frames never
+ * re-integrate the unchanged input solid's volume. */
+const _partVolCache = new Map<string, number>()
+const _MAX_VOL_CACHE_ENTRIES = 32
+
+function cachedPartVolume(part: Part, propAcc: number): number {
+  const key = `${part._h.id}:${propAcc}`
+  const hit = _partVolCache.get(key)
+  if (hit !== undefined) return hit
+  const vol = Number(part._props(propAcc).volume)
+  if (_partVolCache.size >= _MAX_VOL_CACHE_ENTRIES) {
+    const oldest = _partVolCache.keys().next().value
+    if (oldest !== undefined) _partVolCache.delete(oldest)
+  }
+  _partVolCache.set(key, vol)
+  return vol
+}
 
 /**
  * Enable fast live-drag preview mode for Kernos Forge + Part.fillet/chamfer:
@@ -2488,7 +2527,6 @@ let _forgePreviewZone: { brepId: number; selKey: string; minRadius: number } | n
  */
 export function setForgePreviewMode(enabled: boolean): void {
   _forgePreviewMode = enabled
-  if (!enabled) _forgePreviewZone = null
 }
 
 export function isForgePreviewMode(): boolean {
@@ -2496,25 +2534,21 @@ export function isForgePreviewMode(): boolean {
 }
 
 export function shouldSkipNativeInForgePreview(brepId: number, selKey: string, maxRadius: number): boolean {
-  return (
-    _forgePreviewMode &&
-    _forgePreviewZone !== null &&
-    _forgePreviewZone.brepId === brepId &&
-    _forgePreviewZone.selKey === selKey &&
-    maxRadius >= _forgePreviewZone.minRadius - 1e-4
-  )
+  const minRadius = _forgeZoneCache.get(`${brepId}:${selKey}`)
+  return minRadius !== undefined && maxRadius >= minRadius - 1e-4
 }
 
 export function noteForgePreviewFallback(brepId: number, selKey: string, maxRadius: number): void {
-  if (!_forgePreviewMode) return
-  if (
-    _forgePreviewZone === null ||
-    _forgePreviewZone.brepId !== brepId ||
-    _forgePreviewZone.selKey !== selKey
-  ) {
-    _forgePreviewZone = { brepId, selKey, minRadius: maxRadius }
-  } else if (maxRadius < _forgePreviewZone.minRadius) {
-    _forgePreviewZone.minRadius = maxRadius
+  const key = `${brepId}:${selKey}`
+  const existing = _forgeZoneCache.get(key)
+  if (existing === undefined) {
+    if (_forgeZoneCache.size >= _MAX_FORGE_ZONE_ENTRIES) {
+      const oldest = _forgeZoneCache.keys().next().value
+      if (oldest !== undefined) _forgeZoneCache.delete(oldest)
+    }
+    _forgeZoneCache.set(key, maxRadius)
+  } else if (maxRadius < existing) {
+    _forgeZoneCache.set(key, maxRadius)
   }
 }
 
@@ -3178,10 +3212,20 @@ export function applyForgeFillets(
       for (const idx of cylTab.indices) claimed.add(idx)
     }
   }
+  // Apply straight-edge cutters before curved/revolved corner cutters so tangent-meeting
+  // straight fillets are always in place first — avoids order-dependent check(2) retries
+  // that can add ~900ms when curved corners run before adjacent straight edges.
+  for (let i = 0; i < sel.length; i++) {
+    if (claimed.has(i)) continue
+    const built = buildStraightEdgeFillet(part, ops, sel, i, radii[i], continuity, fullness)
+    if (built !== null) {
+      forgeOps.push(built)
+      claimed.add(i)
+    }
+  }
   for (let i = 0; i < sel.length; i++) {
     if (claimed.has(i)) continue
     const built =
-      buildStraightEdgeFillet(part, ops, sel, i, radii[i], continuity, fullness) ??
       (isCustomProfile ? null : buildPlaneExtrudedCurveFillet(part, ops, sel[i], radii[i])) ??
       buildCircularEdgeFillet(ops, sel[i], radii[i], sel, continuity, fullness)
     if (built !== null) {
@@ -3340,111 +3384,148 @@ export function applyForgeFillets(
     cur = part
   }
 
-  let inputStrict = _forgePreviewMode ? false : cur.isValid({ strict: true })
-  const propAcc = _forgePreviewMode ? 1e-2 : 1e-6
-  let curVol = Number(cur._props(propAcc).volume)
-  let curSolids = [...cur.solids()].length
-  for (const op of forgeOps) {
-    const before = curVol
-    const beforeSolids = curSolids
-    let after: Part | null = null
-    let afterVolAccepted = before
-    let afterStrict = false
-    let fallbackValid: Part | null = null
-    let fallbackVol = before
-    // In preview mode `inputStrict` is false so the loop breaks immediately on the first valid tool;
-    // keep fallback candidates available when op.tools[0] fails instead of aborting the preview.
-    for (const makeTool of op.tools) {
-      const tool = makeTool()
-      if (!tool) continue
-      try {
-        const candidate =
-          op.mode === 'cut'
-            ? cur.cut(tool)
-            : op.mode === 'intersect'
-              ? cur.intersect(tool)
-              : cur.fuse(tool)
-        const isRemoving = op.mode === 'cut' || op.mode === 'intersect'
-        if (isRemoving && [...candidate.faces()].length === 0) break
-        if (!candidate.isValid()) continue
-        if ([...candidate.solids()].length !== beforeSolids) continue
-        const afterVol = Number(candidate._props(propAcc).volume)
-        if (isRemoving && !(afterVol > 1e-4)) continue
-        const delta = isRemoving ? before - afterVol : afterVol - before
-        if (delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before) {
-          if (!inputStrict) {
+  // Fast-path Forge op loop:
+  // - Uses `_shapeProblem() === null` (~0.02ms) on intermediate steps instead of `isValid()`
+  //   (~20ms numerical `_props(1e-4)` integration per step), preserving SMLib's zero-integration
+  //   chain-of-Booleans fast path.
+  // - Batches consecutive `mode === 'cut'` ops into a single `state.cut(batchTools)` call
+  //   (1 B-Rep copy + 1 `_booleanProblem` pass instead of N), falling back seamlessly to
+  //   per-op sequential cuts if the batch fails.
+  // - In commit mode, runs full `isValid()` + `check(2)` once on the final solid (re-running
+  //   with `strictPerStep = true` automatically if the final solid is not strictly clean).
+  const isShapeSound = (p: Part): boolean => {
+    const fn = (p as unknown as { _shapeProblem?: () => string | null })._shapeProblem
+    return typeof fn === 'function' ? fn.call(p) === null : p.isValid()
+  }
+  const isBenignCheckProblem = (msg: string): boolean => /bInsideOut bit values don't match/i.test(msg)
+
+  const runOpLoop = (strictPerStep: boolean): { part: Part; clean: boolean } | null => {
+    let state = cur
+    let lastOpClean = true
+    let inputStrictCached: boolean | null = null
+    const isInputStrict = (): boolean => {
+      if (inputStrictCached === null) inputStrictCached = cur.isValid({ strict: true })
+      return inputStrictCached
+    }
+    const propAcc = _forgePreviewMode ? 1e-2 : strictPerStep ? 1e-6 : 1e-4
+    const initVol = cachedPartVolume(state, propAcc)
+    let curVol = initVol
+    let curSolids = [...state.solids()].length
+    const skipIntermediateVol = _forgePreviewMode && forgeOps.length > 1
+    let totalMaxVol = 0
+    for (const op of forgeOps) totalMaxVol += op.maxVol
+
+    for (let opIdx = 0; opIdx < forgeOps.length; opIdx++) {
+      // In live preview mode, batch 2+ consecutive `cut` ops into a single `state.cut(batchTools)`
+      // Boolean call (1 B-Rep copy + 1 `_booleanProblem` pass instead of N); Commit stays on the
+      // per-op sequential loop so strict topology & face counts remain 100% identical.
+      if (_forgePreviewMode && !strictPerStep && forgeOps[opIdx].mode === 'cut') {
+        let batchEnd = opIdx + 1
+        while (batchEnd < forgeOps.length && forgeOps[batchEnd].mode === 'cut') batchEnd++
+        if (batchEnd - opIdx >= 2) {
+          const batchTools: Part[] = []
+          let allBuilt = true
+          for (let bi = opIdx; bi < batchEnd; bi++) {
+            const t = forgeOps[bi].tools[0]?.()
+            if (!t) {
+              allBuilt = false
+              break
+            }
+            batchTools.push(t)
+          }
+          if (allBuilt) {
+            try {
+              const candidate = state.cut(batchTools)
+              const isFinalBatch = batchEnd === forgeOps.length
+              if (
+                [...candidate.faces()].length > 0 &&
+                isShapeSound(candidate) &&
+                [...candidate.solids()].length === curSolids
+              ) {
+                let volOk = true
+                let afterVol = curVol
+                if (isFinalBatch) {
+                  afterVol = Number(candidate._props(propAcc).volume)
+                  const delta = initVol - afterVol
+                  volOk = afterVol > 1e-4 && delta > 1e-7 && delta <= totalMaxVol * 1.05 + 1e-4 * initVol
+                }
+                if (volOk) {
+                  state = candidate
+                  curVol = afterVol
+                  lastOpClean = true
+                  opIdx = batchEnd - 1
+                  continue
+                }
+              }
+            } catch (err) {
+              if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+            }
+          }
+        }
+      }
+
+      const op = forgeOps[opIdx]
+      const isLastOp = opIdx === forgeOps.length - 1
+      const checkStrictHere = !_forgePreviewMode && (strictPerStep || isLastOp)
+      const checkVolHere = !skipIntermediateVol || isLastOp
+      const checkFullValidHere = strictPerStep || (isLastOp && !_forgePreviewMode)
+      const before = curVol
+      const beforeSolids = curSolids
+      let after: Part | null = null
+      let afterVolAccepted = before
+      let fallbackValid: Part | null = null
+      let fallbackVol = before
+      let fallbackOnlyPoleNotice = false
+      for (const makeTool of op.tools) {
+        const tool = makeTool()
+        if (!tool) continue
+        try {
+          const candidate =
+            op.mode === 'cut'
+              ? state.cut(tool)
+              : op.mode === 'intersect'
+                ? state.intersect(tool)
+                : state.fuse(tool)
+          const isRemoving = op.mode === 'cut' || op.mode === 'intersect'
+          if (isRemoving && [...candidate.faces()].length === 0) break
+          if (checkFullValidHere ? !candidate.isValid() : !isShapeSound(candidate)) continue
+          if ([...candidate.solids()].length !== beforeSolids) continue
+          let afterVol = before
+          if (checkVolHere) {
+            afterVol = Number(candidate._props(propAcc).volume)
+            if (isRemoving && !(afterVol > 1e-4)) continue
+            const refVol = skipIntermediateVol ? initVol : before
+            const maxAllowed = skipIntermediateVol ? totalMaxVol : op.maxVol
+            const delta = skipIntermediateVol
+              ? Math.abs(refVol - afterVol)
+              : isRemoving
+                ? before - afterVol
+                : afterVol - before
+            if (!(delta > 1e-7 && delta <= maxAllowed * 1.05 + 1e-4 * refVol)) continue
+          }
+          if (!checkStrictHere) {
             after = candidate
             afterVolAccepted = afterVol
-            afterStrict = false
             break
           }
           // Single check(2) pass instead of running isValid({ strict: true }) + check().
-          // SMLib routinely sets a benign bInsideOut bit mismatch on revolved-torus trim
-          // curves even when the solid is watertight with zero geometric gaps; accept that
-          // immediately instead of burning 3 more revolves + Booleans + checks.
           const problems = candidate.check(2)
           const isStrict = problems.length === 0
-          const isBenignOnly =
-            !isStrict && problems.every((p) => /bInsideOut bit values don't match/i.test(p.message))
-          if (isStrict || isBenignOnly) {
+          const isBenignOnly = !isStrict && problems.every((p) => isBenignCheckProblem(p.message))
+          if (isStrict || isBenignOnly || !isInputStrict()) {
             after = candidate
             afterVolAccepted = afterVol
-            afterStrict = isStrict
+            lastOpClean = true
             break
           }
-          // Never accept a fallback solid with inverted/zero-area face loops.
           if (fallbackValid === null) {
             const hasBadLoop = problems.some((p) => /bad orientation|zero area/i.test(p.message))
             if (!hasBadLoop) {
               fallbackValid = candidate
               fallbackVol = afterVol
-            }
-          }
-        }
-      } catch (err) {
-        if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
-      }
-    }
-    if (after === null && fallbackValid !== null) {
-      after = fallbackValid
-      afterVolAccepted = fallbackVol
-      afterStrict = false
-    }
-    if (after === null && op.mode === 'fuse' && op.rawFuseClip) {
-      for (const makeRaw of op.rawFuseClip.tools) {
-        const raw = makeRaw()
-        if (!raw) continue
-        try {
-          const fused = cur.fuse(raw)
-          const candidate = trimConcaveByLedgeWalls(ops, fused, op.rawFuseClip.faces, sel)
-          if (!candidate) continue
-          if (!candidate.isValid()) continue
-          if ([...candidate.solids()].length !== beforeSolids) continue
-          const afterVol = Number(candidate._props(propAcc).volume)
-          const delta = afterVol - before
-          if (delta > 1e-7 && delta <= op.maxVol * 1.05 + 1e-4 * before) {
-            if (!inputStrict) {
-              after = candidate
-              afterVolAccepted = afterVol
-              afterStrict = false
-              break
-            }
-            const problems = candidate.check(2)
-            const isStrict = problems.length === 0
-            const isBenignOnly =
-              !isStrict && problems.every((p) => /bInsideOut bit values don't match/i.test(p.message))
-            if (isStrict || isBenignOnly) {
-              after = candidate
-              afterVolAccepted = afterVol
-              afterStrict = isStrict
-              break
-            }
-            if (fallbackValid === null) {
-              const hasBadLoop = problems.some((p) => /bad orientation|zero area/i.test(p.message))
-              if (!hasBadLoop) {
-                fallbackValid = candidate
-                fallbackVol = afterVol
-              }
+              fallbackOnlyPoleNotice = problems.every(
+                (p) => isBenignCheckProblem(p.message) || /Internal Coincident ControlPoints/i.test(p.message),
+              )
             }
           }
         } catch (err) {
@@ -3454,15 +3535,72 @@ export function applyForgeFillets(
       if (after === null && fallbackValid !== null) {
         after = fallbackValid
         afterVolAccepted = fallbackVol
-        afterStrict = false
+        if (checkStrictHere && !fallbackOnlyPoleNotice) lastOpClean = false
       }
+      if (after === null && op.mode === 'fuse' && op.rawFuseClip) {
+        for (const makeRaw of op.rawFuseClip.tools) {
+          const raw = makeRaw()
+          if (!raw) continue
+          try {
+            const fused = state.fuse(raw)
+            const candidate = trimConcaveByLedgeWalls(ops, fused, op.rawFuseClip.faces, sel)
+            if (!candidate) continue
+            if (checkFullValidHere ? !candidate.isValid() : !isShapeSound(candidate)) continue
+            if ([...candidate.solids()].length !== beforeSolids) continue
+            let afterVol = before
+            if (checkVolHere) {
+              afterVol = Number(candidate._props(propAcc).volume)
+              const refVol = skipIntermediateVol ? initVol : before
+              const maxAllowed = skipIntermediateVol ? totalMaxVol : op.maxVol
+              const delta = skipIntermediateVol ? Math.abs(afterVol - refVol) : afterVol - before
+              if (!(delta > 1e-7 && delta <= maxAllowed * 1.05 + 1e-4 * refVol)) continue
+            }
+            if (!checkStrictHere) {
+              after = candidate
+              afterVolAccepted = afterVol
+              break
+            }
+            const problems = candidate.check(2)
+            const isStrict = problems.length === 0
+            const isBenignOnly =
+              !isStrict && problems.every((p) => /bInsideOut bit values don't match/i.test(p.message))
+            if (isStrict || isBenignOnly || !isInputStrict()) {
+              after = candidate
+              afterVolAccepted = afterVol
+              break
+            }
+            if (fallbackValid === null) {
+              const hasBadLoop = problems.some((p) => /bad orientation|zero area/i.test(p.message))
+              if (!hasBadLoop) {
+                fallbackValid = candidate
+                fallbackVol = afterVol
+              }
+            }
+          } catch (err) {
+            if (!(err instanceof ModelingError) || _isCrash(err)) throw _crashOf(err)
+          }
+        }
+        if (after === null && fallbackValid !== null) {
+          after = fallbackValid
+          afterVolAccepted = fallbackVol
+          if (checkStrictHere) lastOpClean = false
+        }
+      }
+      if (after === null) return null
+      state = after
+      curVol = afterVolAccepted
+      curSolids = beforeSolids
     }
-    if (after === null) return null
-    cur = after
-    curVol = afterVolAccepted
-    curSolids = beforeSolids
-    inputStrict = afterStrict
+    return { part: state, clean: lastOpClean }
   }
+
+  let res = runOpLoop(false)
+  if ((!res || !res.clean) && !_forgePreviewMode && forgeOps.length > 1) {
+    const strictRes = runOpLoop(true)
+    if (strictRes && (strictRes.clean || !res)) res = strictRes
+  }
+  if (res === null) return null
+  cur = res.part
   markForgeUsed()
   return cur
 }
