@@ -910,14 +910,63 @@ function buildConvexPlanarFillet(
   }
 
   const inwardBisector = w0.add(w1).normalized().mul(Math.min(s * 0.25, 0.2))
-  let marginStart = openAirEndMargin(part, e.start, t.neg(), inwardBisector, e.length)
-  let marginEnd = openAirEndMargin(part, e.end, t, inwardBisector, e.length)
+  const eId = e._identity()
+  const faceIds = new Set(fs.map((f) => f._identity()))
+
+  // Check whether an end vertex terminates on a planar bounding cap face `fCap` that bounds both
+  // incident faces `fs[0]` and `fs[1]` while the solid itself continues past `fCap` (e.g. a block
+  // sitting on top of a cylinder at z = 54.4). In that case we must NEVER extend past `fCap` by an
+  // open-air margin, because the rolling ball's wide reach would gouge into the geometry beyond it.
+  const hasSolidBeyondBoundingCap = (endPt: Vector, outT: Vector): boolean => {
+    for (const v of e.vertices()) {
+      if (v.point.sub(endPt).length > 1e-3) continue
+      for (const fCap of v.faces()) {
+        if (faceIds.has(fCap._identity()) || !fCap.isPlanar) continue
+        let nCap: Vector
+        try {
+          nCap = fCap.normalAt(endPt).normalized()
+        } catch {
+          continue
+        }
+        if (nCap.dot(outT) <= 0.95) continue
+        // Confirm both incident faces lie on the kept side of `fCap` (`<= 1e-2`).
+        let boundsBoth = true
+        for (const f of fs) {
+          for (const g of f.edges()) {
+            if (
+              g.start.sub(endPt).dot(nCap) > 1e-2 ||
+              g.end.sub(endPt).dot(nCap) > 1e-2
+            ) {
+              boundsBoth = false
+              break
+            }
+          }
+          if (!boundsBoth) break
+        }
+        if (!boundsBoth) continue
+        // Check if `part`'s bounding box extends strictly past `fCap` on the `+nCap` side.
+        for (const px of xs) {
+          for (const py of ys) {
+            for (const pz of zs) {
+              if (new Vector(px, py, pz).sub(endPt).dot(nCap) > 1e-2) {
+                return true
+              }
+            }
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  const capBlockedStart = hasSolidBeyondBoundingCap(e.start, t.neg())
+  const capBlockedEnd = hasSolidBeyondBoundingCap(e.end, t)
+  let marginStart = capBlockedStart ? 0 : openAirEndMargin(part, e.start, t.neg(), inwardBisector, e.length)
+  let marginEnd = capBlockedEnd ? 0 : openAirEndMargin(part, e.end, t, inwardBisector, e.length)
 
   // On polygonal/flaring tops (e.g. hexagon, octagon, trapezoid), adjacent faces flare outward
   // past e.start / e.end along ±t. Extend the rolling-ball tool across the flaring span so it
   // sweeps cleanly across the whole top instead of cutting a narrow notch with cliff walls.
-  const eId = e._identity()
-  const faceIds = new Set(fs.map((f) => f._identity()))
   const flaresAlong = (endPt: Vector, outT: Vector): boolean => {
     let hasFlare = false
     for (const v of e.vertices()) {
@@ -932,10 +981,10 @@ function buildConvexPlanarFillet(
     }
     return hasFlare
   }
-  if (flaresAlong(e.start, t.neg())) {
+  if (!capBlockedStart && flaresAlong(e.start, t.neg())) {
     marginStart = Math.max(marginStart, Math.max(0, -minT) + 0.5)
   }
-  if (flaresAlong(e.end, t)) {
+  if (!capBlockedEnd && flaresAlong(e.end, t)) {
     marginEnd = Math.max(marginEnd, Math.max(0, maxT - e.length) + 0.5)
   }
 
@@ -951,7 +1000,82 @@ function buildConvexPlanarFillet(
   const totalLen = e.length + marginStart + marginEnd
   const plane = new Plane(c.sub(t.mul(marginStart)), x, t)
 
-  const makeTool = (pad: number, shiftMid: number, extDeg: number): Part | null => {
+  const compactPad = Math.min(Math.max(radius * 0.25, 0.5), 5.0)
+  const widePad = Math.max(radius * 1.5, s * 1.5)
+
+  // Check if the solid extends past `F0` (+n0) or `F1` (+n1) beyond `compactPad` (e.g. a wider
+  // base cylinder or flange below a sloped block). If the `compactPad` back wall would slice
+  // through solid material, expand that side's pad outward until it exits into open air so the
+  // fillet cuts cleanly behind the arc instead of leaving a thin slot/wafer fin.
+  let maxOut0 = 0
+  let maxOut1 = 0
+  for (const px of xs) {
+    for (const py of ys) {
+      for (const pz of zs) {
+        const rel = new Vector(px, py, pz).sub(c)
+        const d0 = rel.dot(n0)
+        const d1 = rel.dot(n1)
+        if (d0 > maxOut0) maxOut0 = d0
+        if (d1 > maxOut1) maxOut1 = d1
+      }
+    }
+  }
+
+  const cosTheta = n0.dot(n1)
+  const sin2Theta = Math.max(1e-6, 1 - cosTheta * cosTheta)
+  const computeCornerOut = (baseC: Vector, p0Pad: number, p1Pad: number): Vector => {
+    const eff0 = Math.max(p0Pad, p1Pad * Math.max(0, cosTheta))
+    const eff1 = Math.max(p1Pad, p0Pad * Math.max(0, cosTheta))
+    const alpha = (eff0 - eff1 * cosTheta) / sin2Theta
+    const beta = (eff1 - eff0 * cosTheta) / sin2Theta
+    return baseC.add(n0.mul(alpha)).add(n1.mul(beta))
+  }
+
+  let pad0 = compactPad
+  let pad1 = compactPad
+  if (maxOut0 > compactPad - 1e-3 || maxOut1 > compactPad - 1e-3) {
+    const tFracs = [0.05, 0.28, 0.5, 0.72, 0.95]
+    const uFracs = [0.0, 0.25, 0.5, 0.75, 1.0]
+    const backWallHitsSolid = (side: 0 | 1, testPad0: number, testPad1: number): boolean => {
+      const aSide = side === 0 ? p0 : p1
+      const nSide = side === 0 ? n0 : n1
+      const pSide = side === 0 ? testPad0 : testPad1
+      const bSide = aSide.add(nSide.mul(pSide))
+      const cOut = computeCornerOut(c, testPad0, testPad1)
+      const seg = cOut.sub(bSide)
+      for (const tf of tFracs) {
+        const tOff = t.mul(-marginStart + tf * totalLen)
+        for (const uf of uFracs) {
+          const probe = bSide.add(seg.mul(uf)).add(tOff)
+          try {
+            if (part.classify(probe)[0] !== 'outside') return true
+          } catch {
+            // ignore classify edge cases
+          }
+        }
+      }
+      return false
+    }
+    if (maxOut0 > compactPad - 1e-3 && backWallHitsSolid(0, pad0, pad1)) {
+      const limit0 = maxOut0 + 1.0
+      const step0 = Math.max(2.0, (limit0 - compactPad) / 8)
+      while (pad0 < limit0 && backWallHitsSolid(0, pad0, pad1)) {
+        pad0 = Math.min(limit0, pad0 + step0)
+      }
+      if (pad0 < limit0) pad0 = Math.min(limit0, pad0 + 1.0)
+    }
+    if (maxOut1 > compactPad - 1e-3 && backWallHitsSolid(1, pad0, pad1)) {
+      const limit1 = maxOut1 + 1.0
+      const step1 = Math.max(2.0, (limit1 - compactPad) / 8)
+      while (pad1 < limit1 && backWallHitsSolid(1, pad0, pad1)) {
+        pad1 = Math.min(limit1, pad1 + step1)
+      }
+      if (pad1 < limit1) pad1 = Math.min(limit1, pad1 + 1.0)
+    }
+  }
+  const expandedBack = pad0 > compactPad + 1e-3 || pad1 > compactPad + 1e-3
+
+  const makeTool = (p0Pad: number, p1Pad: number, shiftMid: number, extDeg: number): Part | null => {
     const shift = shiftMid !== 0 ? midDir.mul(shiftMid) : null
     const cUse = shift ? center.add(shift) : center
     const midUse = shift ? arcMid.add(shift) : arcMid
@@ -964,9 +1088,12 @@ function buildConvexPlanarFillet(
       a0 = cUse.add(n0.mul(ca).add(w0.mul(sa)).mul(radius))
       a1 = cUse.add(n1.mul(ca).add(w1.mul(sa)).mul(radius))
     }
-    const b0 = a0.add(n0.mul(pad))
-    const b1 = a1.add(n1.mul(pad))
-    const cornerOut = c.add(midDir.mul(pad * 2))
+    const b0 = a0.add(n0.mul(p0Pad))
+    const b1 = a1.add(n1.mul(p1Pad))
+    const cornerOut =
+      Math.abs(p0Pad - p1Pad) < 1e-6
+        ? c.add(midDir.mul(p0Pad * 2))
+        : computeCornerOut(c, p0Pad, p1Pad)
     const raw = extrudeSection(
       ops,
       plane,
@@ -986,32 +1113,32 @@ function buildConvexPlanarFillet(
     return trimToolByMiterCuts(ops, raw, miterCuts)
   }
 
-  const compactPad = Math.min(Math.max(radius * 0.25, 0.5), 5.0)
-  const widePad = Math.max(radius * 1.5, s * 1.5)
-
   const tools: Array<() => Part | null> = [
-    () => makeTool(compactPad, 0, 0),
-    () => makeTool(compactPad, 1e-4, 0),
-    () => makeTool(compactPad, -1e-4, 0),
-    () => makeTool(compactPad, 1e-3, 0)?.toNurbs() ?? null,
-    () => makeTool(compactPad, -1e-3, 0)?.toNurbs() ?? null,
-    () => makeTool(compactPad, 0, 2),
+    () => makeTool(pad0, pad1, 0, 0),
+    () => makeTool(pad0, pad1, 1e-4, 0),
+    () => makeTool(pad0, pad1, -1e-4, 0),
+    () => makeTool(pad0, pad1, 1e-3, 0)?.toNurbs() ?? null,
+    () => makeTool(pad0, pad1, -1e-3, 0)?.toNurbs() ?? null,
+    () => makeTool(pad0, pad1, 0, 2),
   ]
-  if (widePad > compactPad + 0.1) {
+  const wide0 = Math.max(widePad, pad0)
+  const wide1 = Math.max(widePad, pad1)
+  if (wide0 > pad0 + 0.1 || wide1 > pad1 + 0.1) {
     tools.push(
-      () => makeTool(widePad, 0, 0),
-      () => makeTool(widePad, 1e-4, 0),
-      () => makeTool(widePad, 1e-3, 0)?.toNurbs() ?? null,
-      () => makeTool(widePad, 0, 2),
+      () => makeTool(wide0, wide1, 0, 0),
+      () => makeTool(wide0, wide1, 1e-4, 0),
+      () => makeTool(wide0, wide1, 1e-3, 0)?.toNurbs() ?? null,
+      () => makeTool(wide0, wide1, 0, 2),
     )
   }
 
   const spandrelArea = radius * radius * (Math.tan(theta / 2) - theta / 2)
+  const extraBackArea = expandedBack ? pad0 * s + pad1 * s + pad0 * pad1 : 0
   const volSpan = Math.max(e.length, Math.min(totalLen, maxT - minT))
   // Reject degenerate sub-1% surface scratches (e.g. from `extDeg = 2` grazing a pocket face)
   // while still allowing partial-length fillets on edges trimmed by earlier adjacent fillets.
   const minVol = Math.max(1e-7, spandrelArea * Math.min(e.length, radius) * 0.01)
-  return { mode: 'cut', tools, maxVol: spandrelArea * volSpan, minVol }
+  return { mode: 'cut', tools, maxVol: (spandrelArea + extraBackArea) * volSpan, minVol }
 }
 
 function localConcaveSpanAlong(
