@@ -1034,43 +1034,64 @@ function buildConvexPlanarFillet(
   let pad0 = compactPad
   let pad1 = compactPad
   if (maxOut0 > compactPad - 1e-3 || maxOut1 > compactPad - 1e-3) {
-    const tFracs = [0.05, 0.28, 0.5, 0.72, 0.95]
-    const uFracs = [0.0, 0.25, 0.5, 0.75, 1.0]
-    const backWallHitsSolid = (side: 0 | 1, testPad0: number, testPad1: number): boolean => {
-      const aSide = side === 0 ? p0 : p1
-      const nSide = side === 0 ? n0 : n1
-      const pSide = side === 0 ? testPad0 : testPad1
-      const bSide = aSide.add(nSide.mul(pSide))
-      const cOut = computeCornerOut(c, testPad0, testPad1)
-      const seg = cOut.sub(bSide)
-      for (const tf of tFracs) {
-        const tOff = t.mul(-marginStart + tf * totalLen)
-        for (const uf of uFracs) {
-          const probe = bSide.add(seg.mul(uf)).add(tOff)
-          try {
-            if (part.classify(probe)[0] !== 'outside') return true
-          } catch {
-            // ignore classify edge cases
-          }
+    const span0 = maxOut0 > compactPad - 1e-3 ? faceMaxSpanAlong(fs[0], c, w0) : Infinity
+    const span1 = maxOut1 > compactPad - 1e-3 ? faceMaxSpanAlong(fs[1], c, w1) : Infinity
+    const overflows0 = maxOut0 > compactPad - 1e-3 && s > span0 + 1e-3
+    const overflows1 = maxOut1 > compactPad - 1e-3 && s > span1 + 1e-3
+    if (overflows0 || overflows1) {
+      const tFracs = [0.1, 0.3, 0.5, 0.7, 0.9]
+      const isSolidAt = (pt: Vector): boolean => {
+        try {
+          return part.classify(pt)[0] !== 'outside'
+        } catch {
+          return false
         }
       }
-      return false
-    }
-    if (maxOut0 > compactPad - 1e-3 && backWallHitsSolid(0, pad0, pad1)) {
-      const limit0 = maxOut0 + 1.0
-      const step0 = Math.max(2.0, (limit0 - compactPad) / 8)
-      while (pad0 < limit0 && backWallHitsSolid(0, pad0, pad1)) {
-        pad0 = Math.min(limit0, pad0 + step0)
+      // Only treat a back-wall hit as a continuous solid protrusion (like a wider lower flange
+      // attached directly behind an overflowed face) when `s` overflows past that face's span AND
+      // there is NO open air gap between `aSide` and `aSide + nSide * compactPad` along `e`.
+      const hasContinuousProtrusion = (side: 0 | 1): boolean => {
+        const aSide = side === 0 ? p0 : p1
+        const nSide = side === 0 ? n0 : n1
+        const probeNear = Math.min(0.5, compactPad * 0.25)
+        const probeMid = compactPad * 0.5
+        for (const tf of tFracs) {
+          const basePt = aSide.add(t.mul(tf * e.length))
+          if (
+            isSolidAt(basePt.add(nSide.mul(probeNear))) &&
+            isSolidAt(basePt.add(nSide.mul(probeMid))) &&
+            isSolidAt(basePt.add(nSide.mul(compactPad)))
+          ) {
+            return true
+          }
+        }
+        return false
       }
-      if (pad0 < limit0) pad0 = Math.min(limit0, pad0 + 1.0)
-    }
-    if (maxOut1 > compactPad - 1e-3 && backWallHitsSolid(1, pad0, pad1)) {
-      const limit1 = maxOut1 + 1.0
-      const step1 = Math.max(2.0, (limit1 - compactPad) / 8)
-      while (pad1 < limit1 && backWallHitsSolid(1, pad0, pad1)) {
-        pad1 = Math.min(limit1, pad1 + step1)
+      const backWallHitsSolid = (side: 0 | 1, testPad: number): boolean => {
+        const aSide = side === 0 ? p0 : p1
+        const nSide = side === 0 ? n0 : n1
+        for (const tf of tFracs) {
+          const probe = aSide.add(t.mul(tf * e.length)).add(nSide.mul(testPad))
+          if (isSolidAt(probe)) return true
+        }
+        return false
       }
-      if (pad1 < limit1) pad1 = Math.min(limit1, pad1 + 1.0)
+      if (overflows0 && hasContinuousProtrusion(0)) {
+        const limit0 = maxOut0 + 1.0
+        const step0 = Math.max(2.0, (limit0 - compactPad) / 8)
+        while (pad0 < limit0 && backWallHitsSolid(0, pad0)) {
+          pad0 = Math.min(limit0, pad0 + step0)
+        }
+        if (pad0 < limit0) pad0 = Math.min(limit0, pad0 + 1.0)
+      }
+      if (overflows1 && hasContinuousProtrusion(1)) {
+        const limit1 = maxOut1 + 1.0
+        const step1 = Math.max(2.0, (limit1 - compactPad) / 8)
+        while (pad1 < limit1 && backWallHitsSolid(1, pad1)) {
+          pad1 = Math.min(limit1, pad1 + step1)
+        }
+        if (pad1 < limit1) pad1 = Math.min(limit1, pad1 + 1.0)
+      }
     }
   }
   const expandedBack = pad0 > compactPad + 1e-3 || pad1 > compactPad + 1e-3
@@ -1294,8 +1315,10 @@ function buildConcavePlanarFillet(
     }
   }
 
+  const isNonCircular =
+    (continuity !== null && continuity !== 'G1') || Math.abs(fullness - 1.0) > 1e-3
   const baseEps = Math.min(0.05, Math.min(L0, L1) * 0.05, radius * 0.05)
-  const eps = edges.length > 1 ? baseEps * (1 + (edgeIdx % 5) * 0.13) : baseEps
+  const eps = isNonCircular && edges.length > 1 ? baseEps * (1 + (edgeIdx % 5) * 0.13) : baseEps
   const b0 = p0!.sub(n0.mul(eps)).sub(w0.mul(eps))
   const b1 = p1!.sub(n1.mul(eps)).sub(w1.mul(eps))
   const cIn = c.sub(n0.mul(eps)).sub(n1.mul(eps))
@@ -2420,7 +2443,8 @@ function buildCircularEdgeFilletFromSpec(
     const sinkRev = Math.min(2e-3, emb * 0.25)
     const seamAnglesRev = [0.4, 0, 1.1]
     const revTools: Array<() => Part | null> = []
-    for (const sink of [sinkRev, 0]) {
+    const revSinks = isCustomProfile ? [sinkRev, 0] : [0, sinkRev]
+    for (const sink of revSinks) {
       for (const ang of seamAnglesRev) {
         const radial =
           ang === 0
