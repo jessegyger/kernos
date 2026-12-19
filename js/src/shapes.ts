@@ -5385,6 +5385,9 @@ export interface ChamferOptions {
    * with a corner face, "mitre" runs the bevels on until they meet (the corners of three bevelled
    * convex edges and no other edge). */
   corners?: 'patch' | 'mitre' | 'miter'
+  /** Set the corners back: the bevels stop `setback` from the corner along each of its edges, and one
+   * larger patch joins them there (as for `fillet`). Equal-distance chamfers only, not with `corners: "mitre"`. */
+  setback?: number | null
 }
 
 /**
@@ -6789,7 +6792,7 @@ export class Part extends _Body {
    */
   chamfer(edges: EdgesLike, length: number, options: ChamferOptions = {}): Part {
     _opts('Part.chamfer', options)
-    const { length2 = null, angle = null, reference = null, propagate = true, corners = 'patch' } = options
+    const { length2 = null, angle = null, reference = null, propagate = true, corners = 'patch', setback = null } = options
     this._requireValid('chamfer')
     const mitre = _cornerStyle('chamfer', corners)
     length = Number(length)
@@ -6862,6 +6865,20 @@ export class Part extends _Body {
     const roundCheck = this._checkRoundSizes(sel, setbacks, 'chamfer', 'length')
     const nearLimit = roundCheck.fill > _NEAR_LIMIT || roundCheck.overlapError !== null
     if (mitre) _requireMitredCorners('chamfer', sel)
+    let setBack = 0
+    if (setback != null) {
+      setBack = Number(setback)
+      if (!(Number.isFinite(setBack) && setBack > 0)) {
+        throw new RangeError(`chamfer: the setback must be positive, not ${setback}`)
+      }
+      if (mitre) {
+        throw new RangeError('chamfer: a corner is mitred (corners="mitre") or set back (setback), not both')
+      }
+      if (two) {
+        throw new RangeError('chamfer: set-back corners require equal-distance chamfers')
+      }
+      _checkSetBackCorners(sel, radii, setBack)
+    }
     const hint = 'the length may be too large for the selected edges'
     // (the volume bound of a bevel is its triangle, half the product of its setbacks)
     const sizes = setbacks.map((b) => (typeof b === 'number' ? b : Math.sqrt([...b.values()].reduce((x, y) => x * y, 1))))
@@ -6897,11 +6914,11 @@ export class Part extends _Body {
               'chamfer',
               () => {
                 if (rs.every((r) => Math.abs(r - rs[0]) < 1e-12)) {
-                  out = _roundEdges('chamfer', hint, brep, kedges, edges, [rs[0]], [0], { toleranceFactor: factor, mitre, isolate })
+                  out = _roundEdges('chamfer', hint, brep, kedges, edges, [rs[0]], [0], { toleranceFactor: factor, mitre, setback: setBack, isolate })
                 } else {
                   // per-edge radii with a linear cross-section, in one call: a call per edge replaces
                   // the edges next to it, and the next call would use freed edges
-                  out = _roundEdges('chamfer', hint, brep, kedges, edges, rs, new Array(kedges.length).fill(0), { toleranceFactor: factor, mitre, isolate })
+                  out = _roundEdges('chamfer', hint, brep, kedges, edges, rs, new Array(kedges.length).fill(0), { toleranceFactor: factor, mitre, setback: setBack, isolate })
                 }
               },
               hint,
@@ -6984,7 +7001,7 @@ export class Part extends _Body {
       return bevel(everything)
     }
     const tryForge = (): Part | null => {
-      if (mitre) return null
+      if (mitre || setBack > 0) return null
       return applyForgeChamfers(
         this,
         {
@@ -6998,6 +7015,7 @@ export class Part extends _Body {
     }
     const allStraightPlanar =
       !mitre &&
+      !(setBack > 0) &&
       sel.length > 0 &&
       sel.every((e) => {
         const fs = [...e.faces()]

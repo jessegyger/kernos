@@ -36,7 +36,7 @@ export const OPTIONS: Record<string, readonly [number, readonly string[]]> = {
   'Mesh.decimate': [1, ['triangles', 'tolerance', 'featureAngle']],
   'Part.bend': [1, ['radius', 'plane', 'start', 'end', 'tolerance']],
   'Part.bends': [0, ['kFactor']],
-  'Part.chamfer': [2, ['length2', 'angle', 'reference', 'propagate', 'corners']],
+  'Part.chamfer': [2, ['length2', 'angle', 'reference', 'propagate', 'corners', 'setback']],
   'Part.deform': [1, ['tolerance']],
   'Part.draftAnalysis': [1, ['minAngle']],
   'Part.fillet': [2, ['continuity', 'fullness', 'propagate', 'corners', 'setback']],

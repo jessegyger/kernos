@@ -213,4 +213,39 @@ describe('Kernos Forge open circular arcs & mixed straight+arc tangent chains', 
       'sequential chamfer across 135° reflex corners must not introduce curved bspline patches',
     )
   })
+
+  it('orders concave fuse ops before convex cut ops when chamfering a shelled box in mixed click order', () => {
+    let b = Box(140, 128, 109)
+    const top = [...b.faces()].find((f) => f.normalAt().z > 0.9)!
+    b = b.shell(2, [top])
+    const vEdges = [...b.edges()].filter((e) => Math.abs(e.start.z - e.end.z) > 50)
+    const outer = vEdges.filter((e) => e.convexity === 'convex')
+    const inner = vEdges.filter((e) => e.convexity === 'concave')
+    const mixed = [outer[0]!, outer[1]!, outer[2]!, inner[0]!, inner[1]!, inner[2]!, inner[3]!, outer[3]!]
+
+    const chMixed = b.chamfer(mixed, 11.33, { propagate: false })
+    const chOrdered = b.chamfer([...inner, ...outer], 11.33, { propagate: false })
+    assert.equal(chMixed.isValid({ strict: true }), true, 'mixed-order shell chamfer must be strictly valid')
+    assert.equal(chMixed.faces().length, chOrdered.faces().length, 'face count must be order-independent')
+    assert.ok(Math.abs(chMixed.volume - chOrdered.volume) < 1e-3, 'volume must be order-independent (no protruding gussets)')
+  })
+
+  it('supports patch, mitre, and setback corner styles on 3-edge box chamfers', () => {
+    const cube = Box(40, 40, 40)
+    const cEdges = [...cube.edges()].filter(
+      (e) =>
+        Math.hypot(e.start.x - 20, e.start.y - 20, e.start.z - 20) < 0.1 ||
+        Math.hypot(e.end.x - 20, e.end.y - 20, e.end.z - 20) < 0.1,
+    )
+    assert.equal(cEdges.length, 3)
+    const patch = cube.chamfer(cEdges, 5, { corners: 'patch', propagate: false })
+    const mitre = cube.chamfer(cEdges, 5, { corners: 'mitre', propagate: false })
+    const setback = cube.chamfer(cEdges, 5, { setback: 7.5, propagate: false })
+    assert.equal(patch.isValid({ strict: true }), true)
+    assert.equal(mitre.isValid({ strict: true }), true)
+    assert.equal(setback.isValid({ strict: true }), true)
+    assert.equal(patch.faces().length, 10)
+    assert.equal(mitre.faces().length, 9)
+    assert.ok(setback.faces().length > patch.faces().length)
+  })
 })

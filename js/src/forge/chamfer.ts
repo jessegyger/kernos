@@ -494,7 +494,13 @@ export function applyForgeChamfers(
 
   const previewFast = isForgePreviewMode()
   let inputStrict = previewFast ? false : cur.isValid({ strict: true })
-  for (const op of forgeOps) {
+  // Always apply concave `fuse` ops before convex `cut` ops so inner corner gussets
+  // are fused before outer bevel cuts trim the exterior cleanly (e.g. shelled boxes).
+  const orderedOps = [
+    ...forgeOps.filter((op) => op.mode === 'fuse'),
+    ...forgeOps.filter((op) => op.mode === 'cut'),
+  ]
+  for (const op of orderedOps) {
     const before = Number(cur._props(1e-6).volume)
     const beforeSolids = [...cur.solids()].length
     let after: Part | null = null
