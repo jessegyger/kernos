@@ -6996,6 +6996,16 @@ export class Part extends _Body {
         setbacks,
       )
     }
+    const allStraightPlanar =
+      !mitre &&
+      sel.length > 0 &&
+      sel.every((e) => {
+        const fs = [...e.faces()]
+        return fs.length === 2 && fs.every((f) => f.isPlanar) && (e.geomType === 'line' || e.geomType === 'bspline')
+      })
+    const inputBsplineCount = allStraightPlanar
+      ? [...this.faces()].filter((f) => f.geomType === 'bspline').length
+      : 0
     try {
       const native = runBevel()
       const nativeProblem = native._shapeProblem()
@@ -7003,6 +7013,19 @@ export class Part extends _Body {
         const forged = tryForge()
         if (forged !== null) return forged
         throw new ModelingError(`chamfer: native result is ${nativeProblem}`)
+      }
+      if (allStraightPlanar) {
+        const nativeBsplineCount = [...native.faces()].filter((f) => f.geomType === 'bspline').length
+        if (nativeBsplineCount > inputBsplineCount) {
+          const forged = tryForge()
+          if (
+            forged !== null &&
+            forged._shapeProblem() === null &&
+            [...forged.faces()].filter((f) => f.geomType === 'bspline').length <= inputBsplineCount
+          ) {
+            return forged
+          }
+        }
       }
       return native
     } catch (e) {

@@ -28,7 +28,7 @@ interface ForgeFilletOp {
 
 const TOUCH_FRACS = [0.01, 0.03, 0.07, 0.12, 0.2, 0.35, 0.5, 0.65, 0.8, 0.88, 0.93, 0.97, 0.99]
 
-function isStraightEdge(edge: Edge): boolean {
+export function isStraightEdge(edge: Edge): boolean {
   if (edge.geomType === 'line') return true
   if (edge.geomType !== 'bspline') return false
   const chord = edge.start.distanceTo(edge.end)
@@ -396,7 +396,7 @@ export function findConcaveMiterCuts(
 
     if (shared.length === 1) {
       const eOther = shared[0]
-      if (eOther.geomType === 'line' && eOther.convexity === 'convex') {
+      if (isStraightEdge(eOther) && eOther.convexity === 'convex') {
         const fOther = [...eOther.faces()]
         const sharedFace =
           fOther.length === 2 && fOther.every((f) => f.isPlanar)

@@ -14,6 +14,7 @@ import {
   findCliffEdge,
   findConcaveMiterCuts,
   isForgePreviewMode,
+  isStraightEdge,
   isTangentChainPartner,
   markForgeUsed,
   openAirEndMargin,
@@ -44,7 +45,14 @@ function edgeFlaresAlong(
       if (g.convexity === 'concave') return false
       if (![...g.faces()].some((f) => faceIds.has(f._identity()))) continue
       const otherPt = g.start.sub(endPt).length > g.end.sub(endPt).length ? g.start : g.end
-      if (otherPt.sub(endPt).dot(outT) > 1e-3) hasFlare = true
+      const gVec = otherPt.sub(endPt)
+      const gLen = gVec.length
+      if (gLen > 1e-6) {
+        const dot = gVec.dot(outT) / gLen
+        // A collinear continuation edge along `outT` is not a flared adjacent wall.
+        if (dot > 1 - 1e-4) continue
+        if (gVec.dot(outT) > 1e-3) hasFlare = true
+      }
     }
   }
   return hasFlare
@@ -383,7 +391,7 @@ function buildStraightEdgeChamfer(
 ): ForgeChamferOp | null {
   const e = edges[i]
   const fs = [...e.faces()]
-  if (e.geomType !== 'line' || fs.length !== 2 || !fs.every((f) => f.isPlanar)) return null
+  if (!isStraightEdge(e) || fs.length !== 2 || !fs.every((f) => f.isPlanar)) return null
   const kind = e.convexity
   if (kind !== 'convex' && kind !== 'concave') return null
 
@@ -405,7 +413,7 @@ function buildStraightEdgeChamfer(
         }
         return (
           kind === 'convex' &&
-          g.geomType === 'line' &&
+          isStraightEdge(g) &&
           g.convexity === 'convex' &&
           [...g.faces()].every((f) => f.isPlanar)
         )

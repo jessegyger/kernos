@@ -166,4 +166,51 @@ describe('Kernos Forge open circular arcs & mixed straight+arc tangent chains', 
     assert.equal([...res.solids()].length, 1, 'single solid')
     assert.ok(res.volume > part.volume + 60, 'concave joint fillet must add fillet volume')
   })
+
+  it('chamfers an L-bracket perimeter with a sharp mitered inner corner (no curved bspline patch)', () => {
+    // 7-vertex L-polygon (includes a collinear split vertex along the bottom edge)
+    const part = Polygon(
+      [-19.243138, -62.188564],
+      [23.681848, -62.188564],
+      [23.681848, 79.604604],
+      [-19.243138, 79.604604],
+      [-19.243138, -10.727941],
+      [-87.712204, -10.727941],
+      [-87.712204, -62.188564],
+    ).extrude(-142.4193)
+    const topCap = [...part.faces()].find((f) => f.normalAt().z > 0.9)!
+    const capEdges = [...topCap.edges()]
+    assert.equal(capEdges.length, 7)
+
+    const equalRes = part.chamfer(capEdges, 8.7927, { propagate: false })
+    assert.equal(equalRes.isValid({ strict: true }), true, 'equal chamfer must be strictly valid')
+    assert.equal(
+      [...equalRes.faces()].filter((f) => f.geomType !== 'plane').length,
+      0,
+      'planar L-cap chamfer must not introduce curved bspline corner patches',
+    )
+
+    const twoDistRes = part.chamfer(capEdges, 8.7927, { length2: 4.5, reference: topCap, propagate: false })
+    assert.equal(twoDistRes.isValid({ strict: true }), true, 'two-distance chamfer must be strictly valid')
+    assert.equal(
+      [...twoDistRes.faces()].filter((f) => f.geomType !== 'plane').length,
+      0,
+      'two-distance planar L-cap chamfer must not introduce curved bspline corner patches',
+    )
+
+    // Pre-chamfer the concave inner vertical edge first (creating a straight bspline edge + two 135° reflex corners),
+    // then chamfer the entire 7-edge L-cap perimeter: must still produce 0 curved bspline patches.
+    const innerEdge = [...part.edges()].find((e) => e.convexity === 'concave')!
+    const preChamfered = part.chamfer([innerEdge], 15, { propagate: false })
+    const cap2 = [...preChamfered.faces()].find((f) => f.normalAt().z > 0.9)!
+    const edges2 = [...cap2.edges()]
+    const seqRes = preChamfered.chamfer(edges2, 9.2472, { propagate: false })
+    assert.equal(seqRes.isValid({ strict: true }), true, 'sequential chamfer must be strictly valid')
+    assert.equal(seqRes.faces().length, preChamfered.faces().length + edges2.length, 'must add exactly 1 chamfer face per edge (no miter overshoot)')
+    assert.equal(
+      [...seqRes.faces()].filter((f) => f.geomType !== 'plane').length,
+      0,
+      'sequential chamfer across 135° reflex corners must not introduce curved bspline patches',
+    )
+  })
 })
